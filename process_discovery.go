@@ -19,10 +19,11 @@ type ProcessInfo struct {
 // systemProcess 平台进程表的统一快照
 type systemProcess struct {
 	PID         int
+	ParentPID   int
 	Executable  string
 	CommandLine string
-	Cwd         string // 仅部分平台可取（Linux /proc）
-	Env         string // 仅部分平台可取（Linux /proc，NUL 分隔）
+	Cwd         string // 工作目录（Linux /proc 或 Windows PEB）
+	Env         string // 环境变量（Linux /proc 或 Windows PEB，NUL 分隔）
 }
 
 // 过于通用的进程名：仅参与 go run 临时产物的名称匹配，避免误杀同名系统进程
@@ -35,7 +36,8 @@ var genericProcessNames = map[string]bool{
 // discoverCommandProcesses 扫描系统进程表，找出属于该启动指令的进程。
 // 不依赖持久化的 LastPID：手动启动、其他工具启动、启动器闪退遗留的进程都能识别。
 // exclude 用于排除本实例 Runner 正在托管的 PID（由 Runner 自己负责停止）。
-func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool) []ProcessInfo {
+// anchorPIDs 为额外可信锚点（如当前托管 PID），其子进程树也会被识别。
+func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool, anchorPIDs ...int) []ProcessInfo {
 	procs, err := listSystemProcesses()
 	if err != nil {
 		return nil
@@ -43,6 +45,7 @@ func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool) []Proces
 	names := commandProcessNames(cmd)
 	self, _ := os.Executable()
 	self = normPath(self)
+	descendants := commandDescendantPIDs(cmd, procs, anchorPIDs)
 
 	out := make([]ProcessInfo, 0, 4)
 	for _, p := range procs {
@@ -54,6 +57,9 @@ func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool) []Proces
 			continue
 		}
 		reason := matchCommandProcess(cmd, names, p)
+		if reason == "" && descendants[p.PID] {
+			reason = "已记录进程的子进程树"
+		}
 		if reason == "" {
 			continue
 		}
@@ -68,11 +74,59 @@ func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool) []Proces
 	return out
 }
 
+// commandDescendantPIDs 计算已记录进程（历史 LastPID / 当前托管 PID）的下级进程集合。
+// LastPID 可能被系统复用：仅当该 PID 已不存在（父进程退出后子进程仍保留 PPID）
+// 或仍是 go 工具进程时才作为锚点，避免误伤被复用 PID 的新进程树。
+func commandDescendantPIDs(cmd *LaunchCommand, procs []systemProcess, extraAnchors []int) map[int]bool {
+	byPID := make(map[int]systemProcess, len(procs))
+	for _, p := range procs {
+		byPID[p.PID] = p
+	}
+	anchors := make(map[int]bool, 2)
+	if cmd != nil && cmd.LastPID > 0 {
+		if p, exists := byPID[cmd.LastPID]; !exists || exeStem(normPath(p.Executable)) == "go" {
+			anchors[cmd.LastPID] = true
+		}
+	}
+	for _, pid := range extraAnchors {
+		if pid > 0 {
+			anchors[pid] = true
+		}
+	}
+	if len(anchors) == 0 {
+		return nil
+	}
+
+	parents := make(map[int]int, len(procs))
+	for _, p := range procs {
+		if p.PID > 0 {
+			parents[p.PID] = p.ParentPID
+		}
+	}
+	want := make(map[int]bool, len(anchors)+4)
+	for pid := range anchors {
+		want[pid] = true
+	}
+	descendants := make(map[int]bool)
+	for changed := true; changed; {
+		changed = false
+		for pid, ppid := range parents {
+			if want[ppid] && !want[pid] {
+				want[pid] = true
+				descendants[pid] = true
+				changed = true
+			}
+		}
+	}
+	return descendants
+}
+
 // matchCommandProcess 返回匹配原因；空字符串表示不属于该指令。
 // 匹配策略从强到弱，避免仅凭进程名误杀无关进程。
 func matchCommandProcess(cmd *LaunchCommand, names map[string]bool, p systemProcess) string {
 	exe := normPath(p.Executable)
 	mainDir := normPath(cmd.MainDir)
+	workDir := normPath(effectiveWorkDir(cmd))
 	moduleDir := normPath(cmd.ModuleDir)
 	stem := exeStem(exe)
 
@@ -106,10 +160,10 @@ func matchCommandProcess(cmd *LaunchCommand, names map[string]bool, p systemProc
 		}
 	}
 
-	// 4) 工作目录与应用目录一致，且是 go 工具或同名进程（手动 go run .）
-	if p.Cwd != "" && validAnchor(mainDir) && normPath(p.Cwd) == mainDir {
-		if isGoTool(stem) || names[stem] {
-			return "工作目录与应用目录一致"
+	// 4) 工作目录与应用目录 / 配置的运行目录一致，且是 go 工具、同名进程或 go run 临时构建产物
+	if p.Cwd != "" && ((validAnchor(mainDir) && normPath(p.Cwd) == mainDir) || (validAnchor(workDir) && normPath(p.Cwd) == workDir)) {
+		if isGoTool(stem) || names[stem] || isGoBuildTemp(exe) {
+			return "工作目录与应用目录或运行目录一致"
 		}
 	}
 

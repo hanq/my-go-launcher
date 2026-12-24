@@ -6,6 +6,7 @@ import { api } from '../api'
 import { compileLevelPattern, resolveLevel } from '../log_level'
 import { confirmDialog } from '../dialog'
 import {
+  chooseDirectory,
   deleteCommand,
   openShellSession,
   queueEchoRun,
@@ -17,12 +18,14 @@ import {
   updateCommand,
   updateWorkspaceEnv,
 } from '../store'
-import type { EnvMap } from '../types'
+import type { EnvMap, GoModSkipState } from '../types'
 
 const cmd = () => selectedCommand()
 const ws = () => selectedWorkspace()
+const emit = defineEmits<{ (e: 'collapse'): void }>()
 
 const name = ref('')
+const workDir = ref('')
 const cmdEnv = ref<EnvMap>({})
 const wsEnv = ref<EnvMap>({})
 const args = ref('')
@@ -117,6 +120,79 @@ async function execGit(gitCmd: string): Promise<void> {
   }
 }
 
+// —— go.mod 本地变更忽略（skip-worktree） ——
+const goMod = ref<GoModSkipState | null>(null)
+const goModBusy = ref(false)
+const goModMsg = ref('')
+
+/** 加载主仓库与各子模块的 go.mod 忽略状态（按钮渲染时判定标签/可用性） */
+async function loadGoModState(): Promise<void> {
+  const c = cmd()
+  if (!c) {
+    goMod.value = null
+    return
+  }
+  const cid = c.id
+  try {
+    const st = (await api.GetGoModSkipState(c.moduleDir)) ?? null
+    if (cmd()?.id === cid) goMod.value = st // 已切换指令时丢弃过期结果
+  } catch {
+    if (cmd()?.id === cid) goMod.value = null
+  }
+}
+
+/** 跟踪 go.mod 的子模块（未跟踪者无法设置 skip-worktree，不参与按钮判定） */
+const goModSubs = computed(() => goMod.value?.submodules.filter((s) => s.hasGoMod) ?? [])
+const subsIgnoredCount = computed(() => goModSubs.value.filter((s) => s.ignored).length)
+const subsAllIgnored = computed(
+  () => goModSubs.value.length > 0 && subsIgnoredCount.value === goModSubs.value.length,
+)
+
+const goModBtnTitle = computed(() => {
+  if (!goMod.value?.isGit) return '不在 git 仓库中'
+  if (!goMod.value?.hasGoMod) return '主仓库未跟踪 go.mod，无法设置忽略'
+  return goMod.value.ignored
+    ? 'git update-index --no-skip-worktree go.mod'
+    : 'git update-index --skip-worktree go.mod'
+})
+
+const subGoModBtnTitle = computed(() => {
+  const cmdText = subsAllIgnored.value
+    ? 'git update-index --no-skip-worktree go.mod'
+    : 'git update-index --skip-worktree go.mod'
+  return `遍历 ${goModSubs.value.length} 个跟踪 go.mod 的子模块逐个执行：${cmdText}（当前已忽略 ${subsIgnoredCount.value}/${goModSubs.value.length}）`
+})
+
+async function toggleGoMod(skip: boolean): Promise<void> {
+  const c = cmd()
+  if (!c || goModBusy.value) return
+  goModBusy.value = true
+  goModMsg.value = ''
+  try {
+    goModMsg.value = await api.SetGoModSkipWorktree(c.moduleDir, skip)
+    await loadGoModState()
+  } catch (e: any) {
+    store.error = String(e?.message ?? e)
+  } finally {
+    goModBusy.value = false
+  }
+}
+
+async function toggleSubGoMod(skip: boolean): Promise<void> {
+  const c = cmd()
+  if (!c || goModBusy.value) return
+  goModBusy.value = true
+  goModMsg.value = ''
+  try {
+    goModMsg.value = await api.SetSubmodulesGoModSkipWorktree(c.moduleDir, skip)
+    await loadGoModState()
+  } catch (e: any) {
+    store.error = String(e?.message ?? e)
+  } finally {
+    goModBusy.value = false
+  }
+}
+
 const injectionPreview = computed(() => {
   const c = cmd()
   const w = ws()
@@ -156,13 +232,16 @@ watch(
     const c = cmd()
     const w = ws()
     name.value = c?.name ?? ''
+    workDir.value = c?.workDir ?? ''
     cmdEnv.value = { ...(c?.envVars || {}) }
     wsEnv.value = { ...(w?.envVars || {}) }
     args.value = (c?.runArgs || []).join(' ')
     cmdPattern.value = c?.logLevelPattern ?? ''
     wsPattern.value = w?.logLevelPattern ?? ''
     saved.value = false
+    goModMsg.value = ''
     void loadGitRoot()
+    void loadGoModState()
   },
   { immediate: true },
 )
@@ -177,6 +256,11 @@ function runSample(): void {
   sampleLevel.value = resolveLevel(sampleLine.value, null, custom).level.toUpperCase()
 }
 
+async function pickWorkDir(): Promise<void> {
+  const dir = await chooseDirectory()
+  if (dir) workDir.value = dir
+}
+
 async function save(): Promise<void> {
   const c = cmd()
   const w = ws()
@@ -187,6 +271,7 @@ async function save(): Promise<void> {
     .filter(Boolean)
   await updateCommand(c, {
     name: name.value.trim() || c.name,
+    workDir: workDir.value.trim(),
     envVars: cmdEnv.value,
     runArgs: argArr,
     logLevelPattern: cmdPattern.value.trim(),
@@ -216,6 +301,9 @@ async function remove(): Promise<void> {
       <div class="d-head">
         <span class="section-title">COMMAND CONFIG</span>
         <div class="flex gap6">
+          <button class="btn btn-ghost btn-icon btn-sm" title="收起右侧面板" @click="emit('collapse')">
+            <Icon name="chevron" :size="12" class="chev-right" />
+          </button>
           <button class="btn btn-danger btn-sm" title="删除指令" @click="remove">
             <Icon name="trash" :size="12" />
           </button>
@@ -238,6 +326,17 @@ async function remove(): Promise<void> {
             <input v-model="name" class="input full" placeholder="默认使用模块名" spellcheck="false" />
             <h4 class="d-sec" style="margin-top: 14px"><Icon name="terminal" :size="12" />启动参数（空格分隔）</h4>
             <input v-model="args" class="input full" placeholder="例如：--port 8080 --debug" spellcheck="false" />
+            <h4 class="d-sec" style="margin-top: 14px"><Icon name="folderOpen" :size="12" />工作目录</h4>
+            <div class="wd-row">
+              <input
+                v-model="workDir"
+                class="input full"
+                :placeholder="`留空 = main dir（${cmd()!.mainDir}）`"
+                spellcheck="false"
+              />
+              <button class="btn btn-sm" title="选择工作目录" @click="pickWorkDir">选择</button>
+            </div>
+            <p class="hint" style="margin-top: 6px; margin-bottom: 0">相对路径按 main dir 解析；留空使用 main dir。</p>
           </div>
         </section>
 
@@ -260,6 +359,12 @@ async function remove(): Promise<void> {
             <div class="path-item">
               <span class="lbl">main file</span>
               <span class="path mono" @click="revealPath(cmd()!.mainDir)">{{ cmd()!.mainFile }}</span>
+            </div>
+            <div class="path-item">
+              <span class="lbl">work dir</span>
+              <span class="path mono" @click="revealPath(workDir.trim() || cmd()!.mainDir)">
+                {{ workDir.trim() || cmd()!.mainDir }}
+              </span>
             </div>
           </div>
         </section>
@@ -382,8 +487,34 @@ async function remove(): Promise<void> {
               >
                 <Icon name="refresh" :size="12" />同步子模块
               </button>
+              <button
+                v-if="goMod?.isGit"
+                class="btn btn-sm git-btn"
+                :class="{ on: goMod?.ignored }"
+                :disabled="gitBusy || goModBusy || !goMod?.hasGoMod"
+                :title="goModBtnTitle"
+                @click="toggleGoMod(!goMod?.ignored)"
+              >
+                <Icon :name="goMod?.ignored ? 'eye' : 'eyeOff'" :size="12" />
+                {{ goMod?.ignored ? '解除go.mod本地忽略' : '忽略go.mod本地变更' }}
+              </button>
+              <button
+                v-if="goModSubs.length"
+                class="btn btn-sm git-btn"
+                :class="{ on: subsAllIgnored }"
+                :disabled="gitBusy || goModBusy"
+                :title="subGoModBtnTitle"
+                @click="toggleSubGoMod(!subsAllIgnored)"
+              >
+                <Icon :name="subsAllIgnored ? 'eye' : 'eyeOff'" :size="12" />
+                {{ subsAllIgnored ? '解除子模块go.mod本地忽略' : '忽略子模块go.mod本地变更' }}
+              </button>
             </div>
-            <p class="git-hint">在当前微服务的 git 根目录执行，执行过程与结果在「交互终端」中查看。</p>
+            <p v-if="goModMsg" class="git-msg mono">{{ goModMsg }}</p>
+            <p class="git-hint">
+              「同步」类按钮在 git 根目录的交互终端执行；「go.mod 忽略」由后端直接执行（git update-index
+              --[no-]skip-worktree go.mod），忽略后 go.mod 的本地修改不再出现在 git status / diff。
+            </p>
           </div>
         </section>
       </div>
@@ -412,6 +543,18 @@ async function remove(): Promise<void> {
   justify-content: space-between;
   padding: 10px 12px;
   border-bottom: 1px solid var(--line-faint);
+}
+.chev-right {
+  transform: rotate(-90deg);
+}
+.wd-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wd-row .input {
+  flex: 1;
+  min-width: 0;
 }
 .d-body {
   flex: 1;
@@ -592,6 +735,21 @@ async function remove(): Promise<void> {
 .git-btn {
   width: 100%;
   justify-content: center;
+}
+.git-btn.on {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.git-btn.on:hover {
+  background: var(--accent-soft);
+}
+.git-msg {
+  font-size: 10.5px;
+  color: var(--accent);
+  margin: 6px 0 0;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .git-hint {
   font-size: 10px;

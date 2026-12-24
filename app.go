@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -15,15 +16,21 @@ import (
 
 // App 后端应用：绑定到 Wails 前端
 type App struct {
-	ctx    context.Context
-	store  *Store
-	runner *Runner
-	shell  *ShellManager
-	done   chan struct{}
+	ctx         context.Context
+	store       *Store
+	runner      *Runner
+	shell       *ShellManager
+	done        chan struct{}
+	shutdownOnce sync.Once
+	activeMu     sync.Mutex
+	activeWsID   string // 前端当前选中的工作区（用于关窗时校验运行中进程）
+	orchMu      sync.Mutex // 串行化全部启动/全部停止编排
+	orchStateMu sync.Mutex
+	orchState   map[string]OrchestrationEvent
 }
 
 func NewApp() *App {
-	a := &App{done: make(chan struct{})}
+	a := &App{done: make(chan struct{}), orchState: map[string]OrchestrationEvent{}}
 	a.store = NewStore()
 	a.runner = NewRunner(a.emit)
 	a.runner.SetOnExit(a.onCommandExit)
@@ -38,12 +45,106 @@ func (a *App) startup(ctx context.Context) {
 	go a.windowStateSaver()
 }
 
-// shutdown 退出时保存窗口状态并停止所有子进程与会话，避免遗留孤儿进程
-func (a *App) shutdown(ctx context.Context) {
-	a.saveWindowState(ctx)
-	close(a.done)
+// stopChildren 停止全部由启动器拉起的应用与终端会话（含各自整棵进程树）；
+// 幂等，供关窗前、退出回调与显式调用复用。
+func (a *App) stopChildren() {
 	a.runner.StopAll()
 	a.shell.CloseAll()
+}
+
+// QuitBlockedEvent 关窗被阻止事件（返回给前端展示原因）
+type QuitBlockedEvent struct {
+	Names []string `json:"names"`
+}
+
+// SetActiveWorkspace 记录前端当前选中的工作区（工作区切换时调用）
+func (a *App) SetActiveWorkspace(workspaceID string) {
+	a.activeMu.Lock()
+	a.activeWsID = workspaceID
+	a.activeMu.Unlock()
+}
+
+func (a *App) activeWorkspace() string {
+	a.activeMu.Lock()
+	defer a.activeMu.Unlock()
+	return a.activeWsID
+}
+
+// runningItems 返回指定工作区下方仍在运行的进程描述列表（启动指令 + 交互终端中执行中的指令）；
+// workspaceID 为空时检查全部工作区。
+func (a *App) runningItems(workspaceID string) []string {
+	var wsList []*Workspace
+	if workspaceID != "" {
+		if ws := a.store.Get(workspaceID); ws != nil {
+			wsList = []*Workspace{ws}
+		}
+	} else {
+		wsList = a.store.List()
+	}
+	if len(wsList) == 0 {
+		return nil
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, ws := range wsList {
+		for _, c := range ws.Commands {
+			if a.runner.IsActive(c.ID) {
+				label := c.Name
+				if label == "" {
+					label = c.ID
+				}
+				names = append(names, label)
+				seen[c.ID] = true
+			}
+		}
+	}
+	for _, cid := range a.shell.RunningCommands(workspaceID) {
+		_, c := a.store.FindCommand(cid)
+		label := cid
+		if c != nil {
+			label = c.Name
+			if label == "" {
+				label = cid
+			}
+		}
+		names = append(names, label+"（终端）")
+	}
+	return names
+}
+
+// RequestQuit 前端关窗入口：当前工作区仍有运行中的进程时拒绝退出并报错；
+// 无运行进程时才关闭窗口。
+func (a *App) RequestQuit(workspaceID string) error {
+	if strings.TrimSpace(workspaceID) != "" {
+		a.SetActiveWorkspace(workspaceID)
+	}
+	wsID := a.activeWorkspace()
+	if names := a.runningItems(wsID); len(names) > 0 {
+		return fmt.Errorf("当前工作区仍有运行中的进程，请先关闭所有运行中的应用后再退出：%s", strings.Join(names, "、"))
+	}
+	wailsruntime.Quit(a.ctx)
+	return nil
+}
+
+// beforeClose 在窗口真正退出前检查：当前工作区有运行中进程时阻止关闭并通知前端；
+// 无运行进程时才同步清理子进程树并允许关闭。
+func (a *App) beforeClose(_ context.Context) bool {
+	if names := a.runningItems(a.activeWorkspace()); len(names) > 0 {
+		a.emit("quit:blocked", QuitBlockedEvent{Names: names})
+		return true
+	}
+	a.stopChildren()
+	return false
+}
+
+// shutdown 退出时停止所有子进程与会话并保存窗口状态，避免遗留孤儿进程。
+// 先杀进程再做窗口状态存取，避免窗口销毁后 runtime 调用异常导致清理被跳过。
+func (a *App) shutdown(ctx context.Context) {
+	a.shutdownOnce.Do(func() {
+		a.stopChildren()
+		close(a.done)
+		a.saveWindowState(ctx)
+	})
 }
 
 // ───────────────────────── 窗口状态 ─────────────────────────
@@ -168,7 +269,7 @@ func (a *App) GetRuntimeInfo() map[string]string {
 		"os":      runtime.GOOS,
 		"arch":    runtime.GOARCH,
 		"go":      runtime.Version(),
-		"version": "0.2.0",
+		"version": "0.2.2",
 	}
 }
 
@@ -285,8 +386,8 @@ func (a *App) DeleteWorkspace(id string) error {
 
 // ───────────────────────── 启动指令 CRUD ─────────────────────────
 
-// AddCommand 从 main 入口新增一条启动指令（name 为空则默认用模块名）
-func (a *App) AddCommand(workspaceID, mainEntryID, name string) (*LaunchCommand, error) {
+// AddCommand 从 main 入口新增一条启动指令（name 为空则默认用模块名；workDir 为空则默认用 MainDir）
+func (a *App) AddCommand(workspaceID, mainEntryID, name, workDir string) (*LaunchCommand, error) {
 	ws := a.store.Get(workspaceID)
 	if ws == nil {
 		return nil, fmt.Errorf("工作区不存在")
@@ -315,6 +416,7 @@ func (a *App) AddCommand(workspaceID, mainEntryID, name string) (*LaunchCommand,
 		ModulePath:  entry.ModulePath,
 		MainDir:     entry.MainDir,
 		MainFile:    entry.MainFile,
+		WorkDir:     strings.TrimSpace(workDir),
 		EnvVars:     EnvMap{},
 		RunArgs:     []string{},
 		Status:      StatusStopped,
@@ -326,7 +428,7 @@ func (a *App) AddCommand(workspaceID, mainEntryID, name string) (*LaunchCommand,
 	return a.decorateCommand(cmd), nil
 }
 
-// UpdateCommand 修改启动指令（外显名 / 环境变量 / 参数）
+// UpdateCommand 修改启动指令（外显名 / 工作目录 / 环境变量 / 参数）
 func (a *App) UpdateCommand(cmd *LaunchCommand) (*LaunchCommand, error) {
 	ws, _ := a.store.FindCommand(cmd.ID)
 	if ws == nil {
@@ -343,6 +445,7 @@ func (a *App) UpdateCommand(cmd *LaunchCommand) (*LaunchCommand, error) {
 		return nil, fmt.Errorf("启动指令不存在")
 	}
 	target.Name = cmd.Name
+	target.WorkDir = strings.TrimSpace(cmd.WorkDir)
 	target.EnvVars = cmd.EnvVars
 	target.RunArgs = cmd.RunArgs
 	target.LogLevelPattern = strings.TrimSpace(cmd.LogLevelPattern)
@@ -365,10 +468,16 @@ func (a *App) DeleteCommand(workspaceID, commandID string) error {
 	for i, c := range ws.Commands {
 		if c.ID == commandID {
 			ws.Commands = append(ws.Commands[:i], ws.Commands[i+1:]...)
+			removeOrchestrationCommand(ws, commandID)
 			return a.store.Update(ws)
 		}
 	}
 	return fmt.Errorf("启动指令不存在")
+}
+
+// ReorderWorkspaces 按给定 ID 顺序重排工作区并持久化（拖拽排序）
+func (a *App) ReorderWorkspaces(workspaceIDs []string) error {
+	return a.store.ReorderWorkspaces(workspaceIDs)
 }
 
 // ReorderCommands 按给定 ID 顺序重排启动指令并持久化（拖拽排序）
@@ -445,11 +554,12 @@ func (a *App) FindProcesses(workspaceID, commandID string) ([]ProcessInfo, error
 	if cmd == nil {
 		return nil, fmt.Errorf("启动指令不存在")
 	}
+	managedPID := a.runner.ManagedPID(commandID)
 	exclude := map[int]bool{}
-	if pid := a.runner.ManagedPID(commandID); pid > 0 {
-		exclude[pid] = true
+	if managedPID > 0 {
+		exclude[managedPID] = true
 	}
-	return discoverCommandProcesses(cmd, exclude), nil
+	return discoverCommandProcesses(cmd, exclude, managedPID), nil
 }
 
 // KillCommand 强制结束该指令在系统中的所有相关进程。
@@ -471,7 +581,7 @@ func (a *App) KillCommand(workspaceID, commandID string) error {
 	if managedPID > 0 {
 		exclude[managedPID] = true
 	}
-	procs := discoverCommandProcesses(cmd, exclude)
+	procs := discoverCommandProcesses(cmd, exclude, managedPID)
 
 	// 旧版本写入的 LastPID：扫描不到时兜底一次，避免升级后残留进程无法清理
 	if len(procs) == 0 && cmd.LastPID > 0 && cmd.LastPID != managedPID && processExists(cmd.LastPID) {
@@ -551,39 +661,26 @@ func (a *App) RestartCommand(workspaceID, commandID, mode string) error {
 	return a.start(commandID, mode)
 }
 
-// StartAll 一键启动工作区全部指令
+// StartAll 一键按编排顺序启动工作区应用；未配置编排时按指令列表顺序。
 func (a *App) StartAll(workspaceID string) (map[string]string, error) {
+	a.orchMu.Lock()
+	defer a.orchMu.Unlock()
 	ws := a.store.Get(workspaceID)
 	if ws == nil {
 		return nil, fmt.Errorf("工作区不存在")
 	}
-	result := map[string]string{}
-	for _, c := range ws.Commands {
-		if a.runner.IsRunning(c.ID) {
-			result[c.ID] = "skipped"
-			continue
-		}
-		if err := a.start(c.ID, "run"); err != nil {
-			result[c.ID] = err.Error()
-		} else {
-			result[c.ID] = "started"
-		}
-	}
-	return result, nil
+	return a.startAllOrchestrated(ws)
 }
 
-// StopAll 一键停止工作区全部指令
+// StopAll 一键按编排停止顺序关闭工作区应用；未配置编排时按指令列表顺序。
 func (a *App) StopAll(workspaceID string) error {
+	a.orchMu.Lock()
+	defer a.orchMu.Unlock()
 	ws := a.store.Get(workspaceID)
 	if ws == nil {
 		return fmt.Errorf("工作区不存在")
 	}
-	for _, c := range ws.Commands {
-		if a.runner.IsRunning(c.ID) {
-			_ = a.runner.Stop(c.ID, false)
-		}
-	}
-	return nil
+	return a.stopAllOrchestrated(ws)
 }
 
 // ───────────────────────── 日志 / 工具 ─────────────────────────

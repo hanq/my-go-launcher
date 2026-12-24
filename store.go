@@ -214,6 +214,32 @@ func (s *Store) List() []*Workspace {
 	return out
 }
 
+// ReorderWorkspaces 按给定 ID 顺序重排工作区并持久化（拖拽排序）
+func (s *Store) ReorderWorkspaces(ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byID := map[string]*Workspace{}
+	for _, w := range s.data.Workspaces {
+		byID[w.ID] = w
+	}
+	ordered := make([]*Workspace, 0, len(s.data.Workspaces))
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if w, ok := byID[id]; ok && !seen[id] {
+			ordered = append(ordered, w)
+			seen[id] = true
+		}
+	}
+	// 兜底：未出现在传入列表中的工作区追加在末尾
+	for _, w := range s.data.Workspaces {
+		if !seen[w.ID] {
+			ordered = append(ordered, w)
+		}
+	}
+	s.data.Workspaces = ordered
+	return s.save()
+}
+
 func (s *Store) Get(id string) *Workspace {
 	s.mu.Lock()
 	defer s.mu.Unlock()

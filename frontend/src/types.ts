@@ -23,6 +23,8 @@ export interface LaunchCommand {
   modulePath: string
   mainDir: string
   mainFile: string
+  /** 运行工作目录；空 = mainDir，相对路径按 mainDir 解析 */
+  workDir: string
   envVars: EnvMap
   runArgs: string[]
   /** 自定义日志级别识别正则（捕获组 1 / 命名组 level 为级别词；留空用内置识别） */
@@ -44,6 +46,41 @@ export interface Workspace {
   createdAt: number
   mainEntries: MainEntry[]
   commands: LaunchCommand[]
+  /** 启动/停止编排配置；空 = 按指令列表顺序 */
+  orchestration?: Orchestration | null
+}
+
+/** 编排配置：节点引用 LaunchCommand.ID；未列出的指令不参与全部启动/停止 */
+export interface Orchestration {
+  nodes: OrchestrationNode[]
+}
+
+export interface OrchestrationNode {
+  commandId: string
+  /** 启动依赖：这些节点先启动 */
+  dependsOn?: string[]
+  /** 停止优先：当前节点必须先于这些节点停止 */
+  stopBefore?: string[]
+  startWaitMs?: number
+  stopTimeoutMs?: number
+  continueOnError?: boolean
+}
+
+export interface OrchestrationStepResult {
+  commandId: string
+  name: string
+  status: 'pending' | 'starting' | 'waiting' | 'running' | 'stopping' | 'stopped' | 'skipped' | 'failed' | string
+  message?: string
+  pid?: number
+}
+
+export interface OrchestrationEvent {
+  workspaceId: string
+  action: 'start' | 'stop' | string
+  phase: 'running' | 'done' | string
+  current?: string
+  error?: string
+  steps: OrchestrationStepResult[]
 }
 
 export interface LogLine {
@@ -104,6 +141,8 @@ export interface ShellSessionInfo {
   dir: string
   shell: string
   startedAt: number
+  /** 已提交指令尚未执行完毕（阻塞指令运行中不显示输入提示符） */
+  running?: boolean
 }
 
 /** 终端会话输出事件（字节块） */
@@ -112,10 +151,43 @@ export interface ShellOutEvent {
   data: string
 }
 
+/** 指令执行完毕事件（完成标记触发） */
+export interface ShellDoneEvent {
+  commandId: string
+  sessionId: string
+  dir: string
+}
+
+/** 终端补全结果：word 为当前待替换词元，candidates 为完整替换词元 */
+export interface ShellCompletion {
+  word: string
+  candidates: string[]
+}
+
+/** 关窗被运行中进程阻止事件 */
+export interface QuitBlockedEvent {
+  names: string[]
+}
+
 /** 终端会话退出事件 */
 export interface ShellExitEvent {
   commandId: string
   /** 会话 ID：会话被重启替换后，旧会话的退出事件据此被忽略 */
   sessionId: string
   code: number
+}
+
+/** 子模块 go.mod 忽略状态（skip-worktree） */
+export interface GoModSubmodule {
+  path: string
+  hasGoMod: boolean
+  ignored: boolean
+}
+
+/** go.mod 本地变更忽略状态：主仓库 + 各子模块 */
+export interface GoModSkipState {
+  isGit: boolean
+  hasGoMod: boolean
+  ignored: boolean
+  submodules: GoModSubmodule[]
 }

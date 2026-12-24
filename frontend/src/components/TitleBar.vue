@@ -1,6 +1,22 @@
 <script setup lang="ts">
-import { windowMinimise, windowToggleMaximise, windowQuit } from '../api'
+import { api, windowMinimise, windowToggleMaximise } from '../api'
 import { store } from '../store'
+import { confirmDialog } from '../dialog'
+
+async function onClose(): Promise<void> {
+  try {
+    await api.RequestQuit(store.selectedWorkspaceId)
+  } catch (e: any) {
+    const msg = String(e?.message ?? e)
+    await confirmDialog({
+      title: '无法退出',
+      message: msg,
+      danger: true,
+      confirmText: '知道了',
+      cancelText: '',
+    })
+  }
+}
 
 // 线性 SVG 图标（stroke 风格，viewBox 24×24，stroke-width 2）
 </script>
@@ -10,7 +26,6 @@ import { store } from '../store'
     <div class="brand">
       <span class="brand-mark">⌁</span>
       <span class="brand-name mono">GO&nbsp;LAUNCHER</span>
-      <span class="brand-sub mono">/ dev console</span>
     </div>
 
     <div class="metrics mono no-drag">
@@ -28,7 +43,7 @@ import { store } from '../store'
       <button class="wc" title="最大化/还原" @click="windowToggleMaximise">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="5" width="14" height="14" rx="1"/></svg>
       </button>
-      <button class="wc close" title="关闭" @click="windowQuit">
+      <button class="wc close" title="关闭" @click="onClose">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
       </button>
     </div>
@@ -62,11 +77,6 @@ import { store } from '../store'
   font-weight: 700;
   letter-spacing: 0.22em;
   color: #eef3f7;
-}
-.brand-sub {
-  font-size: 10px;
-  letter-spacing: 0.14em;
-  color: var(--text-faint);
 }
 .metrics {
   margin-left: auto;

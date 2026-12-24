@@ -1,5 +1,16 @@
 // 后端 API 薄封装：直接使用 Wails 注入的 window.go.main.App，避免依赖生成文件命名
-import type { LaunchCommand, LogLine, ProcessInfo, RuntimeInfo, ShellSessionInfo, Workspace } from './types'
+import type {
+  GoModSkipState,
+  LaunchCommand,
+  LogLine,
+  Orchestration,
+  OrchestrationEvent,
+  ProcessInfo,
+  RuntimeInfo,
+  ShellCompletion,
+  ShellSessionInfo,
+  Workspace,
+} from './types'
 
 interface Backend {
   GetRuntimeInfo(): Promise<RuntimeInfo>
@@ -9,7 +20,8 @@ interface Backend {
   ScanWorkspace(id: string): Promise<Workspace>
   UpdateWorkspace(ws: Workspace): Promise<Workspace>
   DeleteWorkspace(id: string): Promise<void>
-  AddCommand(workspaceId: string, mainEntryId: string, name: string): Promise<LaunchCommand>
+  ReorderWorkspaces(workspaceIds: string[]): Promise<void>
+  AddCommand(workspaceId: string, mainEntryId: string, name: string, workDir: string): Promise<LaunchCommand>
   UpdateCommand(cmd: LaunchCommand): Promise<LaunchCommand>
   DeleteCommand(workspaceId: string, commandId: string): Promise<void>
   ReorderCommands(workspaceId: string, commandIds: string[]): Promise<void>
@@ -18,6 +30,11 @@ interface Backend {
   KillCommand(workspaceId: string, commandId: string): Promise<void>
   RestartCommand(workspaceId: string, commandId: string, mode: string): Promise<void>
   StartAll(workspaceId: string): Promise<Record<string, string>>
+  GetOrchestration(workspaceId: string): Promise<Orchestration | null>
+  SaveOrchestration(workspaceId: string, orchestration: Orchestration): Promise<void>
+  ValidateOrchestration(workspaceId: string, orchestration: Orchestration): Promise<void>
+  ResetOrchestration(workspaceId: string): Promise<void>
+  GetOrchestrationState(workspaceId: string): Promise<OrchestrationEvent | null>
   StopAll(workspaceId: string): Promise<void>
   GetLog(commandId: string): Promise<LogLine[]>
   FindProcesses(workspaceId: string, commandId: string): Promise<ProcessInfo[]>
@@ -28,6 +45,7 @@ interface Backend {
   RestartShellSession(commandId: string, dir: string): Promise<ShellSessionInfo | null>
   SwitchShellDir(commandId: string, dir: string): Promise<ShellSessionInfo | null>
   RunShellLine(commandId: string, line: string): Promise<string[]>
+  CompleteShellLine(commandId: string, line: string): Promise<ShellCompletion>
   GetShellBuffer(commandId: string): Promise<string>
   GetShellHistory(workspaceId: string): Promise<string[]>
   ClearShellHistory(workspaceId: string): Promise<string[]>
@@ -35,6 +53,11 @@ interface Backend {
   SetShellFavorite(workspaceId: string, line: string, on: boolean): Promise<string[]>
   GetGitBranches(workspaceId: string): Promise<Record<string, string>>
   GetGitRoot(dir: string): Promise<string>
+  GetGoModSkipState(dir: string): Promise<GoModSkipState>
+  SetGoModSkipWorktree(dir: string, skip: boolean): Promise<string>
+  SetSubmodulesGoModSkipWorktree(dir: string, skip: boolean): Promise<string>
+  SetActiveWorkspace(workspaceID: string): Promise<void>
+  RequestQuit(workspaceID: string): Promise<void>
 }
 
 const go = (window as any).go

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -32,6 +33,8 @@ func TestMatchCommandProcess(t *testing.T) {
 		{"启动器临时构建", systemProcess{PID: 105, Executable: filepath.Join(os.TempDir(), "go-launcher", "abc12345.exe")}, true},
 		{"go run 临时构建", systemProcess{PID: 106, Executable: filepath.Join(os.TempDir(), "go-build999", "b001", "exe", "demoapp")}, true},
 		{"环境变量标记", systemProcess{PID: 107, Executable: filepath.Join(root, "..", "elsewhere", "app"), Env: "GOLAUNCHER_APP_DIR=" + mainDir + "\x00"}, true},
+		{"go run 临时 main.exe 且工作目录一致", systemProcess{PID: 108, Executable: filepath.Join(os.TempDir(), "go-build1", "b001", "exe", "main.exe"), Cwd: mainDir}, true},
+		{"go run 临时 main.exe 但工作目录不符", systemProcess{PID: 109, Executable: filepath.Join(os.TempDir(), "go-build1", "b001", "exe", "main.exe"), Cwd: filepath.Join(root, "other")}, false},
 	}
 
 	for _, tc := range cases {
@@ -58,6 +61,34 @@ func TestGenericProcessNameNotMatched(t *testing.T) {
 	}
 }
 
+// 验证子进程树识别：仅包含已记录锚点的后代，且被复用为非 go 进程的 LastPID 不参与
+func TestCommandDescendantPIDs(t *testing.T) {
+	procs := []systemProcess{
+		{PID: 10, ParentPID: 1, Executable: `C:\Go\bin\go.exe`},
+		{PID: 11, ParentPID: 10, Executable: `C:\Temp\go-build1\exe\main.exe`},
+		{PID: 12, ParentPID: 11, Executable: `C:\Temp\child.exe`},
+		{PID: 20, ParentPID: 1, Executable: `C:\Windows\notepad.exe`},
+		{PID: 21, ParentPID: 20, Executable: `C:\Windows\calc.exe`},
+	}
+	// LastPID 指向 go.exe 时，其子孙进程均纳入
+	cmd := &LaunchCommand{LastPID: 10}
+	desc := commandDescendantPIDs(cmd, procs, nil)
+	if !desc[11] || !desc[12] || desc[21] {
+		t.Fatalf("后代集合错误: %v", desc)
+	}
+	// LastPID 已被非 go 进程复用（notepad）时，不把它的子进程算进来
+	cmd = &LaunchCommand{LastPID: 20}
+	desc = commandDescendantPIDs(cmd, procs, nil)
+	if desc[21] {
+		t.Fatalf("复用 PID 不应命中: %v", desc)
+	}
+	// 显式传入的托管锚点不受复用校验限制
+	desc = commandDescendantPIDs(&LaunchCommand{}, procs, []int{20})
+	if !desc[21] {
+		t.Fatalf("显式锚点应命中子进程: %v", desc)
+	}
+}
+
 // 路径包含匹配必须带边界，app 不能命中 app2
 func TestContainsPathBoundary(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "app")
@@ -76,14 +107,20 @@ func TestListSystemProcesses(t *testing.T) {
 		t.Fatalf("listSystemProcesses: %v", err)
 	}
 	self := os.Getpid()
-	found := false
-	for _, p := range procs {
-		if p.PID == self {
-			found = true
+	var found *systemProcess
+	for i := range procs {
+		if procs[i].PID == self {
+			found = &procs[i]
 			break
 		}
 	}
-	if !found {
+	if found == nil {
 		t.Fatalf("系统进程列表未包含当前进程 PID %d（共 %d 项）", self, len(procs))
+	}
+	if found.ParentPID <= 0 {
+		t.Fatalf("未读取到当前进程的父 PID: %+v", found)
+	}
+	if runtime.GOOS == "windows" && (found.Cwd == "" || found.CommandLine == "") {
+		t.Fatalf("Windows PEB 读取失败，Cwd=%q CommandLine=%q", found.Cwd, found.CommandLine)
 	}
 }

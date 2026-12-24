@@ -40,6 +40,8 @@ type ShellSessionInfo struct {
 	Dir         string `json:"dir"`
 	Shell       string `json:"shell"` // powershell | cmd | bash | zsh | sh | fish
 	StartedAt   int64  `json:"startedAt"`
+	// Running 表示已提交的指令尚未执行完毕：前端据此避免在阻塞指令运行期间提前显示输入提示符
+	Running bool `json:"running"`
 }
 
 // shellOutEvent 输出事件（字节块）
@@ -55,14 +57,34 @@ type shellExitEvent struct {
 	Code      int    `json:"code"`
 }
 
+// shellDoneEvent 指令执行完毕事件（由注入到 Shell 输入中的完成标记触发，
+// 用于在阻塞指令真正结束后才恢复输入提示符）
+type shellDoneEvent struct {
+	CommandID string `json:"commandId"`
+	SessionID string `json:"sessionId"`
+	Dir       string `json:"dir"`
+}
+
+// 指令完成标记：内部注入到每条提交指令之后，输出流中命中后剥离且不显示给用户
+const (
+	shellMarkerPrefix = "@@GLDONE_"
+	shellMarkerSuffix = "@@"
+)
+
 type shellSession struct {
 	info  ShellSessionInfo
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
 
-	mu     sync.Mutex
-	buf    []byte
-	closed bool
+	mu       sync.Mutex
+	buf      []byte
+	closed   bool
+	markerNo int64
+	// pendingMarkers 已提交但尚未完成的完成标记（按提交顺序）
+	pendingMarkers []string
+
+	// outCarry 仅由 stdout pump goroutine 访问：暂存可能为半个完成标记的尾部文本
+	outCarry string
 
 	done    chan struct{}
 	manager *ShellManager
@@ -93,6 +115,12 @@ func (m *ShellManager) emitOut(commandID, data string) {
 func (m *ShellManager) emitExit(commandID, sessionID string, code int) {
 	if m.emit != nil {
 		m.emit("shell:exit", shellExitEvent{CommandID: commandID, SessionID: sessionID, Code: code})
+	}
+}
+
+func (m *ShellManager) emitDone(commandID, sessionID, dir string) {
+	if m.emit != nil {
+		m.emit("shell:done", shellDoneEvent{CommandID: commandID, SessionID: sessionID, Dir: dir})
 	}
 }
 
@@ -175,6 +203,18 @@ func shellPrelude(kind string) string {
 			`$PSDefaultParameterValues['Out-File:Encoding']='utf8'`
 	default:
 		return ""
+	}
+}
+
+// shellEchoCommand 生成输出完成标记的 Shell 命令（输出到 stdout）
+func shellEchoCommand(kind, token string) string {
+	switch kind {
+	case "powershell", "pwsh":
+		return "Write-Output '" + token + "'"
+	case "cmd":
+		return "echo " + token
+	default:
+		return "printf '%s\\n' '" + token + "'"
 	}
 }
 
@@ -301,6 +341,136 @@ func (s *shellSession) writeLine(line string) error {
 	return err
 }
 
+// writeCommand 提交用户指令：在指令之后附加完成标记行，标记只会在此前指令（含阻塞程序）
+// 真正结束后才被 Shell 执行，输出流中由 stdout 过滤器拦截并触发 shell:done。
+func (s *shellSession) writeCommand(line string) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return fmt.Errorf("会话已关闭")
+	}
+	if len(line) > shellWriteLimit {
+		s.mu.Unlock()
+		return fmt.Errorf("指令过长（>%dKB）", shellWriteLimit/1024)
+	}
+	s.markerNo++
+	token := fmt.Sprintf("%s%d%s", shellMarkerPrefix, s.markerNo, shellMarkerSuffix)
+	s.pendingMarkers = append(s.pendingMarkers, token)
+	s.mu.Unlock()
+
+	payload := line + "\n" + shellEchoCommand(s.info.Shell, token) + "\n"
+	if _, err := io.WriteString(s.stdin, payload); err != nil {
+		s.mu.Lock()
+		for i, t := range s.pendingMarkers {
+			if t == token {
+				s.pendingMarkers = append(s.pendingMarkers[:i], s.pendingMarkers[i+1:]...)
+				break
+			}
+		}
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// matchMarker 处理 stdout 中出现的完成标记：若标记属于当前会话的待完成队列则移除并触发 shell:done
+func (s *shellSession) matchMarker(token string) {
+	s.mu.Lock()
+	found := -1
+	for i, t := range s.pendingMarkers {
+		if t == token {
+			found = i
+			break
+		}
+	}
+	if found >= 0 {
+		s.pendingMarkers = append(s.pendingMarkers[:found], s.pendingMarkers[found+1:]...)
+	}
+	info := s.info
+	s.mu.Unlock()
+	if found >= 0 {
+		s.manager.emitDone(info.CommandID, info.ID, info.Dir)
+	}
+}
+
+// partialMarkerTail 返回文本末尾可能是标记前缀的字节数（需暂存，避免把半截标记先发给前端）
+func partialMarkerTail(text string) int {
+	max := len(shellMarkerPrefix) - 1
+	if len(text) < max {
+		max = len(text)
+	}
+	for n := max; n > 0; n-- {
+		if strings.HasSuffix(text, shellMarkerPrefix[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
+// filterStdout 从 stdout 文本中剥离内部完成标记；返回普通输出文本与命中的标记列表，
+// 调用方先推送普通输出再触发完成事件，避免提示符画在遗留输出之前。
+func (s *shellSession) filterStdout(chunk string, flush bool) (string, []string) {
+	data := s.outCarry + chunk
+	s.outCarry = ""
+	if flush {
+		return extractMarkers(data)
+	}
+	var out strings.Builder
+	var tokens []string
+	for {
+		idx := strings.Index(data, shellMarkerPrefix)
+		if idx < 0 {
+			keep := partialMarkerTail(data)
+			out.WriteString(data[:len(data)-keep])
+			s.outCarry = data[len(data)-keep:]
+			return out.String(), tokens
+		}
+		rest := data[idx+len(shellMarkerPrefix):]
+		end := strings.Index(rest, shellMarkerSuffix)
+		if end < 0 {
+			out.WriteString(data[:idx])
+			s.outCarry = data[idx:]
+			return out.String(), tokens
+		}
+		out.WriteString(data[:idx])
+		token := shellMarkerPrefix + rest[:end] + shellMarkerSuffix
+		data = rest[end+len(shellMarkerSuffix):]
+		// 标记输出带换行：吃掉紧随其后的行尾
+		if strings.HasPrefix(data, "\r\n") {
+			data = data[2:]
+		} else if strings.HasPrefix(data, "\n") {
+			data = data[1:]
+		}
+		tokens = append(tokens, token)
+	}
+}
+
+func extractMarkers(data string) (string, []string) {
+	var out strings.Builder
+	var tokens []string
+	for {
+		idx := strings.Index(data, shellMarkerPrefix)
+		if idx < 0 {
+			out.WriteString(data)
+			return out.String(), tokens
+		}
+		out.WriteString(data[:idx])
+		rest := data[idx+len(shellMarkerPrefix):]
+		end := strings.Index(rest, shellMarkerSuffix)
+		if end < 0 {
+			return out.String(), tokens
+		}
+		token := shellMarkerPrefix + rest[:end] + shellMarkerSuffix
+		data = rest[end+len(shellMarkerSuffix):]
+		if strings.HasPrefix(data, "\r\n") {
+			data = data[2:]
+		} else if strings.HasPrefix(data, "\n") {
+			data = data[1:]
+		}
+		tokens = append(tokens, token)
+	}
+}
+
 // close 结束会话：整树强杀并等待退出
 func (s *shellSession) close(wait bool) {
 	s.mu.Lock()
@@ -414,6 +584,7 @@ func (m *ShellManager) start(workspaceID, commandID, dir string) (*ShellSessionI
 		_ = stdin.Close()
 		return nil, fmt.Errorf("启动 Shell 失败: %w", err)
 	}
+	postStartProcess(cmd)
 
 	s := &shellSession{
 		info: ShellSessionInfo{
@@ -423,6 +594,7 @@ func (m *ShellManager) start(workspaceID, commandID, dir string) (*ShellSessionI
 			Dir:         dir,
 			Shell:       kind,
 			StartedAt:   time.Now().UnixMilli(),
+			Running:     false,
 		},
 		cmd:     cmd,
 		stdin:   stdin,
@@ -445,27 +617,37 @@ func (m *ShellManager) start(workspaceID, commandID, dir string) (*ShellSessionI
 	// 会出现「实时绘制 + 回放」各画一条，打开会话时显示两条横幅。
 	s.appendOut(banner)
 
-	go m.pump(commandID, stdout)
-	go m.pump(commandID, stderr)
+	go m.pump(commandID, stdout, s, true)
+	go m.pump(commandID, stderr, s, false)
 	go s.wait()
 
 	info := s.info
 	return &info, nil
 }
 
-func (m *ShellManager) pump(commandID string, rc io.ReadCloser) {
+func (m *ShellManager) pump(commandID string, rc io.ReadCloser, s *shellSession, isStdout bool) {
 	defer rc.Close()
 	dec := &streamDecoder{}
 	buf := make([]byte, 8192)
+	handle := func(text string, flush bool) {
+		var tokens []string
+		if isStdout {
+			text, tokens = s.filterStdout(text, flush)
+		}
+		if text != "" {
+			m.emitOut(commandID, text)
+		}
+		for _, tok := range tokens {
+			s.matchMarker(tok)
+		}
+	}
 	for {
 		n, err := rc.Read(buf)
 		if n > 0 {
-			m.emitOut(commandID, dec.decode(buf[:n]))
+			handle(dec.decode(buf[:n]), false)
 		}
 		if err != nil {
-			if rest := dec.flush(); rest != "" {
-				m.emitOut(commandID, rest)
-			}
+			handle(dec.flush(), true)
 			return
 		}
 	}
@@ -476,7 +658,10 @@ func (m *ShellManager) Get(commandID string) *ShellSessionInfo {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s := m.sessions[commandID]; s != nil {
+		s.mu.Lock()
 		info := s.info
+		info.Running = len(s.pendingMarkers) > 0
+		s.mu.Unlock()
 		return &info
 	}
 	return nil
@@ -502,6 +687,71 @@ func (m *ShellManager) Write(commandID, line string) error {
 		return fmt.Errorf("终端会话未开启")
 	}
 	return s.writeLine(line)
+}
+
+// WriteCommand 向会话提交用户指令（附加完成标记），并同步跟踪 cd 后的工作目录
+func (m *ShellManager) WriteCommand(commandID, line string) error {
+	m.mu.Lock()
+	s := m.sessions[commandID]
+	m.mu.Unlock()
+	if s == nil {
+		return fmt.Errorf("终端会话未开启")
+	}
+	if err := s.writeCommand(line); err != nil {
+		return err
+	}
+	if target, ok := parseCdTarget(line); ok {
+		s.mu.Lock()
+		next := target
+		if next == "" {
+			if home, err := os.UserHomeDir(); err == nil {
+				next = home
+			}
+		}
+		if next != "" {
+			if !filepath.IsAbs(next) {
+				next = filepath.Join(s.info.Dir, next)
+			}
+			if st, err := os.Stat(next); err == nil && st.IsDir() {
+				if abs, err := filepath.Abs(next); err == nil {
+					s.info.Dir = filepath.Clean(abs)
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+// parseCdTarget 识别 cd 类命令并提取目标目录；返回 ok=false 表示不是 cd 命令
+func parseCdTarget(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", false
+	}
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return "", false
+	}
+	cmdName := strings.ToLower(fields[0])
+	switch cmdName {
+	case "cd", "chdir", "set-location", "sl", "pushd":
+	default:
+		return "", false
+	}
+	target := strings.TrimSpace(line[len(fields[0]):])
+	if cmdName == "cd" || cmdName == "chdir" {
+		// cmd 的 cd /d <path>
+		if len(target) >= 3 && strings.EqualFold(target[:2], "/d") && (target[2] == ' ' || target[2] == '\t') {
+			target = strings.TrimSpace(target[2:])
+		}
+	}
+	target = strings.TrimSpace(strings.Trim(target, "'\""))
+	if target == "" || target == "-" || strings.HasPrefix(target, "/") || strings.HasPrefix(target, "-") {
+		// 无参数（回到用户主目录）保留 target 为空由调用方处理；选项 / 多参数命令不跟踪
+		return target, target == ""
+	}
+	return target, true
 }
 
 // Restart 重开会话（先杀旧会话整树）；dir 为空沿用原目录
@@ -562,6 +812,33 @@ func (m *ShellManager) Close(commandID string) error {
 	return nil
 }
 
+// RunningCommands 返回工作区内仍有指令在执行中的会话 commandID 列表；
+// workspaceID 为空时返回全部工作区。
+func (m *ShellManager) RunningCommands(workspaceID string) []string {
+	m.mu.Lock()
+	list := make([]*shellSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.Unlock()
+	var out []string
+	for _, s := range list {
+		s.mu.Lock()
+			running := len(s.pendingMarkers) > 0
+			ws := s.info.WorkspaceID
+			cmdID := s.info.CommandID
+			s.mu.Unlock()
+		if !running {
+			continue
+		}
+		if workspaceID != "" && ws != workspaceID {
+			continue
+		}
+		out = append(out, cmdID)
+	}
+	return out
+}
+
 // CloseAll 结束全部会话（退出时调用，不等待）
 func (m *ShellManager) CloseAll() {
 	m.mu.Lock()
@@ -611,7 +888,7 @@ func (a *App) RunShellLine(commandID, line string) ([]string, error) {
 	if ws == nil {
 		return nil, fmt.Errorf("启动指令不存在")
 	}
-	if err := a.shell.Write(commandID, line); err != nil {
+	if err := a.shell.WriteCommand(commandID, line); err != nil {
 		return nil, err
 	}
 	return a.store.RecordShellHistory(ws.ID, line), nil

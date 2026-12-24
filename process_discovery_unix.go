@@ -46,13 +46,25 @@ func listLinuxProcesses() ([]systemProcess, error) {
 		if b, err := os.ReadFile(dir + "/environ"); err == nil && len(b) < 1<<20 {
 			p.Env = string(b)
 		}
+		// /proc/<pid>/stat: pid (comm) state ppid ...，comm 可能含空格，从最后一个 ')' 起解析
+		if b, err := os.ReadFile(dir + "/stat"); err == nil {
+			s := string(b)
+			if i := strings.LastIndex(s, ")"); i >= 0 {
+				fields := strings.Fields(s[i+1:])
+				if len(fields) >= 2 {
+					if ppid, err := strconv.Atoi(fields[1]); err == nil {
+						p.ParentPID = ppid
+					}
+				}
+			}
+		}
 		out = append(out, p)
 	}
 	return out, nil
 }
 
 func listPSProcesses() ([]systemProcess, error) {
-	out, err := exec.Command("ps", "-axo", "pid=,command=").Output()
+	out, err := exec.Command("ps", "-axo", "pid=,ppid=,command=").Output()
 	if err != nil {
 		return nil, err
 	}
@@ -63,16 +75,17 @@ func listPSProcesses() ([]systemProcess, error) {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) < 3 {
 			continue
 		}
 		pid, err := strconv.Atoi(fields[0])
 		if err != nil || pid <= 0 {
 			continue
 		}
-		cmdline := strings.Join(fields[1:], " ")
-		exe := strings.Trim(fields[1], `"'`)
-		procs = append(procs, systemProcess{PID: pid, Executable: exe, CommandLine: cmdline})
+		ppid, _ := strconv.Atoi(fields[1])
+		cmdline := strings.Join(fields[2:], " ")
+		exe := strings.Trim(fields[2], `"'`)
+		procs = append(procs, systemProcess{PID: pid, ParentPID: ppid, Executable: exe, CommandLine: cmdline})
 	}
 	return procs, nil
 }

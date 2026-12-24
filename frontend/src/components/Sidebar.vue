@@ -2,9 +2,9 @@
 import { ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import {
-  deleteCommand,
   deleteWorkspace,
   reorderCommands,
+  reorderWorkspaces,
   restartCommand,
   scanWorkspace,
   selectCommand,
@@ -23,7 +23,9 @@ import type { LaunchCommand, Workspace } from '../types'
 const emit = defineEmits<{
   (e: 'new-workspace'): void
   (e: 'add-command', ws: Workspace): void
+  (e: 'open-orchestration', ws: Workspace): void
   (e: 'open-env', ws: Workspace): void
+  (e: 'collapse'): void
 }>()
 
 const expanded = ref<Record<string, boolean>>({})
@@ -68,18 +70,6 @@ async function onRestart(cmd: LaunchCommand): Promise<void> {
   await restartCommand(cmd.workspaceId, cmd.id, cmd.mode || 'run')
 }
 
-/** 删除当前指令（二次确认；运行中的进程会先被强停，后端同时关闭其终端会话） */
-async function onDeleteCommand(cmd: LaunchCommand): Promise<void> {
-  const ok = await confirmDialog({
-    title: `删除指令 · ${cmd.name}`,
-    message: '删除后该指令的启动配置（环境变量、参数）将被移除；运行中的进程会先被强制停止。',
-    danger: true,
-    confirmText: '删除',
-  })
-  if (!ok) return
-  await deleteCommand(cmd.workspaceId, cmd.id)
-}
-
 async function onKillProcesses(cmd: LaunchCommand): Promise<void> {
   await confirmKillInSystem(cmd.workspaceId, cmd.id, cmd.name)
 }
@@ -112,11 +102,52 @@ async function onDelete(ws: Workspace): Promise<void> {
   await deleteWorkspace(ws.id)
 }
 
-// —— 拖拽排序 ——
+// —— 工作区拖拽排序 ——
+const wsDraggingId = ref<string | null>(null)
+const wsDragOverId = ref<string | null>(null)
+
+function onWorkspaceDragStart(e: DragEvent, ws: Workspace): void {
+  wsDraggingId.value = ws.id
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', `workspace:${ws.id}`)
+  }
+}
+
+function onWorkspaceDragOver(e: DragEvent, ws: Workspace): void {
+  if (!wsDraggingId.value) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  if (ws.id !== wsDraggingId.value) wsDragOverId.value = ws.id
+}
+
+async function onWorkspaceDrop(e: DragEvent, target: Workspace): Promise<void> {
+  if (!wsDraggingId.value) return
+  e.preventDefault()
+  const sourceId = wsDraggingId.value
+  wsDraggingId.value = null
+  wsDragOverId.value = null
+  if (sourceId === target.id) return
+  const arr = store.workspaces
+  const from = arr.findIndex((w) => w.id === sourceId)
+  if (from < 0) return
+  const [moved] = arr.splice(from, 1)
+  const to = arr.findIndex((w) => w.id === target.id)
+  arr.splice(to < 0 ? arr.length : to, 0, moved)
+  await reorderWorkspaces(arr.map((w) => w.id))
+}
+
+function onWorkspaceDragEnd(): void {
+  wsDraggingId.value = null
+  wsDragOverId.value = null
+}
+
+// —— 指令拖拽排序 ——
 const draggingId = ref<string | null>(null)
 const dragOverId = ref<string | null>(null)
 
 function onDragStart(e: DragEvent, cmd: LaunchCommand): void {
+  e.stopPropagation()
   draggingId.value = cmd.id
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
@@ -125,12 +156,15 @@ function onDragStart(e: DragEvent, cmd: LaunchCommand): void {
 }
 
 function onDragOver(e: DragEvent, cmd: LaunchCommand): void {
+  if (wsDraggingId.value) return
   e.preventDefault()
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
   dragOverId.value = cmd.id
 }
 
 async function onDrop(e: DragEvent, target: LaunchCommand): Promise<void> {
+  if (wsDraggingId.value) return
+  e.stopPropagation()
   e.preventDefault()
   const ws = selectedWorkspace()
   const sourceId = draggingId.value
@@ -156,9 +190,14 @@ function onDragEnd(): void {
   <aside class="sidebar">
     <div class="sidebar-head">
       <span class="section-title">WORKSPACES</span>
-      <button class="btn btn-primary btn-sm" @click="emit('new-workspace')">
-        <Icon name="plus" :size="12" />新建
-      </button>
+      <div class="head-actions">
+        <button class="btn btn-ghost btn-icon btn-sm" title="收起左侧面板" @click="emit('collapse')">
+          <Icon name="chevron" :size="12" class="chev-left" />
+        </button>
+        <button class="btn btn-primary btn-sm" @click="emit('new-workspace')">
+          <Icon name="plus" :size="12" />新建
+        </button>
+      </div>
     </div>
 
     <div class="sidebar-body">
@@ -171,16 +210,29 @@ function onDragEnd(): void {
         v-for="ws in store.workspaces"
         :key="ws.id"
         class="ws"
-        :class="{ open: expanded[ws.id], active: store.selectedWorkspaceId === ws.id }"
+        :class="{
+          open: expanded[ws.id],
+          active: store.selectedWorkspaceId === ws.id,
+          dragging: wsDraggingId === ws.id,
+          'drag-over': wsDragOverId === ws.id,
+        }"
+        @dragover="onWorkspaceDragOver($event, ws)"
+        @drop="onWorkspaceDrop($event, ws)"
       >
-        <div class="ws-head" @click="toggle(ws)">
+        <div
+          class="ws-head"
+          draggable="true"
+          @click="toggle(ws)"
+          @dragstart="onWorkspaceDragStart($event, ws)"
+          @dragend="onWorkspaceDragEnd"
+        >
           <span class="chev" :class="{ open: expanded[ws.id] }"><Icon name="chevron" :size="12" /></span>
           <Icon name="folderOpen" :size="13" class="ws-icon" />
           <span class="ws-name ellipsis">{{ ws.name }}</span>
-          <span v-if="runningCount(ws) > 0" class="ws-run mono" :title="`${runningCount(ws)} 条指令运行中`">
+          <span v-if="runningCount(ws) > 0" class="ws-run mono" :title="`${runningCount(ws)}/${ws.commands.length} 条指令运行中`">
             {{ runningCount(ws) }}/{{ ws.commands.length }}
           </span>
-          <span class="ws-count mono" :title="`${ws.commands.length} 条启动指令`">{{ ws.commands.length }}</span>
+          <span v-else class="ws-count mono" :title="`${ws.commands.length} 条启动指令`">{{ ws.commands.length }}</span>
         </div>
 
         <div v-if="expanded[ws.id]" class="ws-panel" @click.stop>
@@ -236,6 +288,14 @@ function onDragEnd(): void {
               </button>
               <button
                 class="act act-icon"
+                title="编排启动/停止顺序"
+                aria-label="编排启动/停止顺序"
+                @click.stop="emit('open-orchestration', ws)"
+              >
+                <Icon name="workflow" :size="13" />
+              </button>
+              <button
+                class="act act-icon"
                 title="编辑工作区级环境变量"
                 aria-label="工作区环境变量"
                 @click.stop="emit('open-env', ws)"
@@ -279,9 +339,6 @@ function onDragEnd(): void {
               </div>
               <div class="cmd-actions" @click.stop>
                 <template v-if="isRunning(cmd)">
-                  <button class="mini danger" title="删除指令（需二次确认）" @click="onDeleteCommand(cmd)">
-                    <Icon name="trash" :size="11" />
-                  </button>
                   <button class="mini" title="优雅关闭" @click="stopCommand(ws.id, cmd.id)">
                     <Icon name="stop" :size="11" />
                   </button>
@@ -307,11 +364,6 @@ function onDragEnd(): void {
       </div>
     </div>
 
-    <div class="sidebar-foot">
-      <span class="mono">{{ store.runtimeInfo.os }}/{{ store.runtimeInfo.arch }}</span>
-      <span class="dot" :class="store.ready ? 'running' : ''"></span>
-      <span class="mono">{{ store.ready ? 'BACKEND ONLINE' : 'CONNECTING…' }}</span>
-    </div>
   </aside>
 </template>
 
@@ -330,6 +382,14 @@ function onDragEnd(): void {
   padding: 12px 12px 8px;
   gap: 8px;
 }
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.chev-left {
+  transform: rotate(90deg);
+}
 .sidebar-body {
   flex: 1;
   overflow-y: auto;
@@ -338,6 +398,12 @@ function onDragEnd(): void {
 .ws {
   margin-bottom: 6px;
   border-radius: var(--radius-sm);
+}
+.ws.dragging {
+  opacity: 0.4;
+}
+.ws.drag-over > .ws-head {
+  box-shadow: inset 0 2px 0 0 var(--accent);
 }
 .ws-head {
   display: flex;
@@ -622,18 +688,21 @@ function onDragEnd(): void {
 .mini.play {
   color: var(--accent);
 }
+.mini.danger {
+  margin-left: 8px;
+  position: relative;
+}
+.mini.danger::before {
+  content: '';
+  position: absolute;
+  left: -5px;
+  top: 2px;
+  bottom: 2px;
+  width: 1px;
+  background: var(--line-faint);
+}
 .mini.danger:hover {
   color: var(--danger);
   border-color: var(--danger);
-}
-.sidebar-foot {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--line-faint);
-  font-size: 9.5px;
-  letter-spacing: 0.06em;
-  color: var(--text-faint);
 }
 </style>

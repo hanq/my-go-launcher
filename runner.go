@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -165,6 +166,20 @@ func (r *Runner) IsRunning(appID string) bool {
 	return ok
 }
 
+// IsActive 返回指令是否处于活动状态（启动中 / 构建中 / 运行中 / 停止中）
+func (r *Runner) IsActive(appID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.procs[appID]; ok {
+		return true
+	}
+	switch r.status[appID].Status {
+	case StatusStarting, StatusBuilding, StatusRunning, StatusStopping:
+		return true
+	}
+	return false
+}
+
 // ManagedPID 返回本实例托管进程的 PID；未运行时返回 0
 func (r *Runner) ManagedPID(appID string) int {
 	r.mu.Lock()
@@ -177,6 +192,52 @@ func (r *Runner) ManagedPID(appID string) int {
 
 func (r *Runner) GetLog(appID string) []LogLine {
 	return r.ring(appID).Snapshot()
+}
+
+// effectiveWorkDir 返回指令配置的工作目录（空 = MainDir；相对路径按 MainDir 解析），不做存在性校验。
+func effectiveWorkDir(lc *LaunchCommand) string {
+	mainDir := filepath.Clean(lc.MainDir)
+	raw := strings.TrimSpace(lc.WorkDir)
+	if raw == "" {
+		return mainDir
+	}
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw)
+	}
+	return filepath.Clean(filepath.Join(mainDir, raw))
+}
+
+// resolveWorkDir 计算并校验实际工作目录。
+func resolveWorkDir(lc *LaunchCommand) (string, error) {
+	dir := effectiveWorkDir(lc)
+	st, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("工作目录不存在或不可访问: %s", dir)
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("工作目录不是目录: %s", dir)
+	}
+	return dir, nil
+}
+
+// goRunPackage 返回在 workDir 下执行 `go run` 时指向 MainDir 的包路径。
+func goRunPackage(workDir, mainDir string) string {
+	workDir, mainDir = filepath.Clean(workDir), filepath.Clean(mainDir)
+	if workDir == mainDir {
+		return "."
+	}
+	rel, err := filepath.Rel(workDir, mainDir)
+	if err != nil {
+		return filepath.ToSlash(mainDir)
+	}
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "." {
+		return "."
+	}
+	if strings.HasPrefix(rel, ".") || strings.HasPrefix(rel, "/") {
+		return rel
+	}
+	return "./" + rel
 }
 
 // Run 启动应用（mode: run|build）
@@ -192,6 +253,16 @@ func (r *Runner) Run(lc *LaunchCommand, mode string, env []string) (int, error) 
 	}
 	if r.IsRunning(lc.ID) {
 		return 0, fmt.Errorf("应用 %s 已在运行", lc.Name)
+	}
+
+	workDir, err := resolveWorkDir(lc)
+	if err != nil {
+		r.emitLog(lc.ID, "system", "✖ "+err.Error())
+		r.SetStatus(StatusEvent{AppID: lc.ID, Status: StatusError, Mode: mode, ExitCode: -1})
+		return 0, err
+	}
+	if strings.TrimSpace(lc.WorkDir) != "" {
+		r.emitLog(lc.ID, "system", fmt.Sprintf("▶ workdir → %s", workDir))
 	}
 
 	r.SetStatus(StatusEvent{AppID: lc.ID, Status: StatusStarting, Mode: mode})
@@ -225,13 +296,14 @@ func (r *Runner) Run(lc *LaunchCommand, mode string, env []string) (int, error) 
 		}
 		binPath := filepath.Join(os.TempDir(), "go-launcher", binName)
 		cmd = exec.Command(binPath, lc.RunArgs...)
-		cmd.Dir = lc.MainDir
+		cmd.Dir = workDir
 		r.emitLog(lc.ID, "system", fmt.Sprintf("$ %s %s", binPath, joinArgs(lc.RunArgs)))
 	} else {
-		args := append([]string{"run", "."}, lc.RunArgs...)
+		pkg := goRunPackage(workDir, lc.MainDir)
+		args := append([]string{"run", pkg}, lc.RunArgs...)
 		cmd = exec.Command(r.goBin, args...)
-		cmd.Dir = lc.MainDir
-		r.emitLog(lc.ID, "system", "$ go run . "+joinArgs(lc.RunArgs))
+		cmd.Dir = workDir
+		r.emitLog(lc.ID, "system", fmt.Sprintf("$ go run %s %s", pkg, joinArgs(lc.RunArgs)))
 	}
 
 	cmd.Env = env
@@ -255,6 +327,7 @@ func (r *Runner) Run(lc *LaunchCommand, mode string, env []string) (int, error) 
 		r.SetStatus(StatusEvent{AppID: lc.ID, Status: StatusError, Mode: mode, ExitCode: -1})
 		return 0, err
 	}
+	postStartProcess(cmd)
 
 	p := &proc{appID: lc.ID, mode: mode, cmd: cmd, pid: cmd.Process.Pid, done: make(chan struct{})}
 	r.mu.Lock()
@@ -327,6 +400,7 @@ func (r *Runner) runBuild(lc *LaunchCommand, binPath string, env []string) error
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	postStartProcess(cmd)
 	go r.pump(lc.ID, "stdout", stdout)
 	go r.pump(lc.ID, "stderr", stderr)
 	return cmd.Wait()
@@ -343,6 +417,15 @@ func (r *Runner) pump(appID, stream string, rc io.ReadCloser) {
 
 // Stop 优雅关闭（close）；force=true 则强杀（kill）
 func (r *Runner) Stop(appID string, force bool) error {
+	return r.StopWithTimeout(appID, 2*time.Second, force)
+}
+
+// StopWithTimeout 优雅关闭并等待最多 timeout；超时后强杀。
+// force=true 时跳过优雅关闭直接强杀。
+func (r *Runner) StopWithTimeout(appID string, timeout time.Duration, force bool) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
 	r.mu.Lock()
 	p := r.procs[appID]
 	if p != nil {
@@ -361,18 +444,25 @@ func (r *Runner) Stop(appID string, force bool) error {
 
 	if force {
 		r.forceKill(p)
-		r.waitDone(p, 5*time.Second)
-		return nil
+		if r.waitDone(p, 5*time.Second) {
+			return nil
+		}
+		return fmt.Errorf("强制结束进程超时")
 	}
 	// 优雅关闭：Windows 控制台进程通常无法优雅关闭，失败则立即强杀
 	if err := r.gracefulKill(p); err != nil {
 		r.forceKill(p)
-		r.waitDone(p, 5*time.Second)
-		return nil
+		if r.waitDone(p, 5*time.Second) {
+			return nil
+		}
+		return fmt.Errorf("强制结束进程超时")
 	}
-	if !r.waitDone(p, 2*time.Second) {
+	if !r.waitDone(p, timeout) {
 		r.forceKill(p)
-		r.waitDone(p, 5*time.Second)
+		if r.waitDone(p, 5*time.Second) {
+			return nil
+		}
+		return fmt.Errorf("强制结束进程超时")
 	}
 	return nil
 }

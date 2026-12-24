@@ -25,10 +25,16 @@ func listSystemProcesses() ([]systemProcess, error) {
 
 	out := make([]systemProcess, 0, 256)
 	for {
-		out = append(out, systemProcess{
+		info := systemProcess{
 			PID:        int(entry.ProcessID),
+			ParentPID:  int(entry.ParentProcessID),
 			Executable: queryProcessImagePath(entry.ProcessID),
-		})
+		}
+		if info.Executable != "" {
+			// 读取目标进程 PEB 中的工作目录、命令行与环境变量，用于精确归属识别
+			info.Cwd, info.CommandLine, info.Env = readProcessDetails(entry.ProcessID)
+		}
+		out = append(out, info)
 		if err := windows.Process32Next(snapshot, &entry); err != nil {
 			break
 		}

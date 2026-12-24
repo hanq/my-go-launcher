@@ -9,14 +9,19 @@ import AppDetail from './components/AppDetail.vue'
 import WorkspaceDialog from './components/WorkspaceDialog.vue'
 import WorkspaceEnvDialog from './components/WorkspaceEnvDialog.vue'
 import AddCommandDialog from './components/AddCommandDialog.vue'
+import OrchestrationDialog from './components/OrchestrationDialog.vue'
+import OrchestrationProgress from './components/OrchestrationProgress.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import Icon from './components/Icon.vue'
 import { clearError, refresh, store } from './store'
-import type { Workspace } from './types'
+import { eventsOn, eventsOff } from './api'
+import { confirmDialog } from './dialog'
+import type { QuitBlockedEvent, Workspace } from './types'
 
 const showNewWs = ref(false)
 const envTarget = ref<Workspace | null>(null)
 const addCmdTarget = ref<Workspace | null>(null)
+const orchTarget = ref<Workspace | null>(null)
 
 // —— 三栏布局：分隔条拖拽调宽（localStorage 记忆，双击恢复默认） ——
 const SIDEBAR_DEFAULT = 264
@@ -38,8 +43,20 @@ function loadWidth(key: string, def: number, min: number, max: number): number {
   }
 }
 
+function loadBool(key: string, def: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw === null) return def
+    return raw === '1' || raw === 'true'
+  } catch {
+    return def
+  }
+}
+
 const sidebarWidth = ref(loadWidth('gl.layout.sidebar', SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX))
 const detailWidth = ref(loadWidth('gl.layout.detail', DETAIL_DEFAULT, DETAIL_MIN, DETAIL_MAX))
+const sidebarCollapsed = ref(loadBool('gl.layout.sidebarCollapsed', false))
+const detailCollapsed = ref(loadBool('gl.layout.detailCollapsed', false))
 
 type SplitterKey = 'sidebar' | 'detail'
 const activeSplitter = ref<SplitterKey | null>(null)
@@ -49,19 +66,38 @@ function saveLayout(): void {
   try {
     localStorage.setItem('gl.layout.sidebar', String(sidebarWidth.value))
     localStorage.setItem('gl.layout.detail', String(detailWidth.value))
+    localStorage.setItem('gl.layout.sidebarCollapsed', sidebarCollapsed.value ? '1' : '0')
+    localStorage.setItem('gl.layout.detailCollapsed', detailCollapsed.value ? '1' : '0')
   } catch {
     /* ignore */
   }
 }
 
+function toggleSidebar(): void {
+  if (activeSplitter.value === 'sidebar') onSplitterUp()
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  saveLayout()
+  clampToViewport()
+}
+
+function toggleDetail(): void {
+  if (activeSplitter.value === 'detail') onSplitterUp()
+  detailCollapsed.value = !detailCollapsed.value
+  saveLayout()
+  clampToViewport()
+}
+
 /** 窗口变窄时等比收缩两侧，保证中间区最小可用宽度 */
 function clampToViewport(): void {
-  const avail = window.innerWidth - MIN_CENTER - SPLITTER_W * 2
-  const total = sidebarWidth.value + detailWidth.value
+  const sidebarVisible = !sidebarCollapsed.value
+  const detailVisible = !detailCollapsed.value
+  const splitters = (sidebarVisible ? 1 : 0) + (detailVisible ? 1 : 0)
+  const avail = window.innerWidth - MIN_CENTER - SPLITTER_W * splitters
+  const total = (sidebarVisible ? sidebarWidth.value : 0) + (detailVisible ? detailWidth.value : 0)
   if (total <= avail) return
   const ratio = avail / total
-  sidebarWidth.value = Math.max(SIDEBAR_MIN, Math.round(sidebarWidth.value * ratio))
-  detailWidth.value = Math.max(DETAIL_MIN, Math.round(detailWidth.value * ratio))
+  if (sidebarVisible) sidebarWidth.value = Math.max(SIDEBAR_MIN, Math.round(sidebarWidth.value * ratio))
+  if (detailVisible) detailWidth.value = Math.max(DETAIL_MIN, Math.round(detailWidth.value * ratio))
 }
 
 function onSplitterDown(which: SplitterKey, e: PointerEvent): void {
@@ -76,10 +112,12 @@ function onSplitterMove(e: PointerEvent): void {
   if (!which) return
   const dx = e.clientX - dragStart.x
   if (which === 'sidebar') {
-    const max = Math.min(SIDEBAR_MAX, window.innerWidth - MIN_CENTER - DETAIL_MIN - SPLITTER_W * 2)
+    const rightMin = detailCollapsed.value ? 0 : DETAIL_MIN + SPLITTER_W
+    const max = Math.min(SIDEBAR_MAX, window.innerWidth - MIN_CENTER - rightMin - SPLITTER_W)
     sidebarWidth.value = Math.min(max, Math.max(SIDEBAR_MIN, dragStart.w + dx))
   } else {
-    const max = Math.min(DETAIL_MAX, window.innerWidth - MIN_CENTER - SIDEBAR_MIN - SPLITTER_W * 2)
+    const leftMin = sidebarCollapsed.value ? 0 : SIDEBAR_MIN + SPLITTER_W
+    const max = Math.min(DETAIL_MAX, window.innerWidth - MIN_CENTER - leftMin - SPLITTER_W)
     detailWidth.value = Math.min(max, Math.max(DETAIL_MIN, dragStart.w - dx))
   }
 }
@@ -101,12 +139,28 @@ function onWindowResize(): void {
   clampToViewport()
 }
 
+function onQuitBlocked(ev: QuitBlockedEvent): void {
+  const names = ev?.names ?? []
+  void confirmDialog({
+    title: '无法退出',
+    message: names.length
+      ? `当前工作区仍有 ${names.length} 个运行中的进程，请先关闭所有运行中的应用后再退出。`
+      : '当前工作区仍有运行中的进程，请先关闭所有运行中的应用后再退出。',
+    lines: names,
+    danger: true,
+    confirmText: '知道了',
+    cancelText: '',
+  })
+}
+
 onMounted(() => {
   refresh()
   clampToViewport()
+  eventsOn('quit:blocked', onQuitBlocked)
   window.addEventListener('resize', onWindowResize)
 })
 onBeforeUnmount(() => {
+  eventsOff('quit:blocked')
   window.removeEventListener('resize', onWindowResize)
   document.body.classList.remove('col-resizing')
 })
@@ -117,12 +171,24 @@ onBeforeUnmount(() => {
     <TitleBar />
     <div class="body">
       <Sidebar
+        v-show="!sidebarCollapsed"
         :style="{ width: sidebarWidth + 'px' }"
         @new-workspace="showNewWs = true"
         @open-env="(ws) => (envTarget = ws)"
         @add-command="(ws) => (addCmdTarget = ws)"
+        @open-orchestration="(ws) => (orchTarget = ws)"
+        @collapse="toggleSidebar"
       />
+      <button
+        v-if="sidebarCollapsed"
+        class="panel-rail rail-left"
+        title="展开左侧工作区面板"
+        @click="toggleSidebar"
+      >
+        <Icon name="chevron" :size="13" class="rail-chev-left" />
+      </button>
       <div
+        v-show="!sidebarCollapsed"
         class="splitter"
         :class="{ active: activeSplitter === 'sidebar' }"
         title="拖拽调整侧边栏宽度（双击恢复默认）"
@@ -148,6 +214,7 @@ onBeforeUnmount(() => {
       </main>
 
       <div
+        v-show="!detailCollapsed"
         class="splitter"
         :class="{ active: activeSplitter === 'detail' }"
         title="拖拽调整信息栏宽度（双击恢复默认）"
@@ -157,7 +224,15 @@ onBeforeUnmount(() => {
         @pointercancel="onSplitterUp"
         @dblclick="onSplitterDblClick('detail')"
       ></div>
-      <AppDetail :style="{ width: detailWidth + 'px' }" />
+      <button
+        v-if="detailCollapsed"
+        class="panel-rail rail-right"
+        title="展开右侧配置面板"
+        @click="toggleDetail"
+      >
+        <Icon name="chevron" :size="13" class="rail-chev-right" />
+      </button>
+      <AppDetail v-show="!detailCollapsed" :style="{ width: detailWidth + 'px' }" @collapse="toggleDetail" />
     </div>
 
     <div v-if="store.loading && !store.ready" class="boot">
@@ -173,6 +248,8 @@ onBeforeUnmount(() => {
     <WorkspaceDialog v-if="showNewWs" @close="showNewWs = false" />
     <WorkspaceEnvDialog v-if="envTarget" :ws="envTarget" @close="envTarget = null" />
     <AddCommandDialog v-if="addCmdTarget" :workspace-id="addCmdTarget.id" @close="addCmdTarget = null" />
+    <OrchestrationDialog v-if="orchTarget" :workspace-id="orchTarget.id" @close="orchTarget = null" />
+    <OrchestrationProgress />
     <ConfirmDialog />
   </div>
 </template>
@@ -268,6 +345,35 @@ onBeforeUnmount(() => {
 .splitter.active::after {
   background: var(--accent);
   box-shadow: 0 0 6px rgba(56, 242, 200, 0.45);
+}
+.panel-rail {
+  flex-shrink: 0;
+  width: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: var(--bg-deep);
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.panel-rail:hover {
+  color: var(--accent);
+  background: var(--surface-2);
+}
+.panel-rail.rail-left {
+  border-right: 1px solid var(--line-faint);
+}
+.panel-rail.rail-right {
+  border-left: 1px solid var(--line-faint);
+}
+.rail-chev-left {
+  transform: rotate(-90deg);
+}
+.rail-chev-right {
+  transform: rotate(90deg);
 }
 </style>
 

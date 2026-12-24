@@ -45,7 +45,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </ul>
         </div>
         <div class="dlg-foot">
-          <button class="btn" @click="settleDialog(false)">{{ dialogState.cancelText }}</button>
+          <button v-if="dialogState.cancelText" class="btn" @click="settleDialog(false)">{{ dialogState.cancelText }}</button>
           <button
             ref="okBtn"
             class="btn"

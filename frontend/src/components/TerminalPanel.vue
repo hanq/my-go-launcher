@@ -24,6 +24,43 @@ let clearedSeq = 0
 let pendingWrites = 0
 let seenTrim = 0
 
+// —— 日志字号（Ctrl+滚轮缩放，localStorage 记忆） ——
+const FONT_SIZE_KEY = 'gl.log.fontSize'
+const FONT_SIZE_DEFAULT = 12.5
+const FONT_SIZE_MIN = 8
+const FONT_SIZE_MAX = 32
+let fontSize = loadFontSize()
+
+function loadFontSize(): number {
+  try {
+    const raw = Number(localStorage.getItem(FONT_SIZE_KEY))
+    if (Number.isFinite(raw) && raw >= FONT_SIZE_MIN && raw <= FONT_SIZE_MAX) return raw
+  } catch {
+    /* ignore */
+  }
+  return FONT_SIZE_DEFAULT
+}
+
+function onWheel(e: WheelEvent): void {
+  if (!e.ctrlKey) return
+  e.preventDefault()
+  const step = e.deltaY < 0 ? 1 : -1
+  const next = Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, fontSize + step))
+  if (next === fontSize) return
+  fontSize = next
+  try {
+    localStorage.setItem(FONT_SIZE_KEY, String(fontSize))
+  } catch {
+    /* ignore */
+  }
+  if (term) term.options.fontSize = fontSize
+  try {
+    fit?.fit()
+  } catch {
+    /* ignore */
+  }
+}
+
 // —— 搜索 ——
 const searchQuery = ref('')
 const searchInfo = reactive({ index: -1, count: 0 })
@@ -308,7 +345,7 @@ function setup(): void {
       brightWhite: '#eef3f7',
     },
     fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace",
-    fontSize: 12.5,
+    fontSize,
     lineHeight: 1.45,
     cursorBlink: true,
     cursorStyle: 'bar',
@@ -329,6 +366,7 @@ function setup(): void {
   })
 
   container.value.addEventListener('contextmenu', onContextMenu)
+  container.value.addEventListener('wheel', onWheel, { passive: false, capture: true })
 
   // Ctrl+Shift+C 或（有选中时）Ctrl+C → 复制
   term.attachCustomKeyEventHandler((e) => {
@@ -356,6 +394,7 @@ function disposeTerm(): void {
   resizeObs?.disconnect()
   resizeObs = null
   container.value?.removeEventListener('contextmenu', onContextMenu)
+  container.value?.removeEventListener('wheel', onWheel, { capture: true })
   searchSub?.dispose()
   searchSub = null
   search?.dispose()

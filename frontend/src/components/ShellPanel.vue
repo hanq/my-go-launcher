@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import Icon from './Icon.vue'
@@ -21,9 +21,10 @@ import {
   toggleShellFavorite,
 } from '../store'
 import type { ShellDirChoice } from '../store'
-import type { ShellOutEvent } from '../types'
+import type { ShellDoneEvent, ShellOutEvent } from '../types'
 
 const container = ref<HTMLDivElement>()
+const wrapEl = ref<HTMLDivElement>()
 let term: Terminal | null = null
 let fit: FitAddon | null = null
 let resizeObs: ResizeObserver | null = null
@@ -35,6 +36,38 @@ const busy = ref(false)
 const drawerOpen = ref(false)
 /** 当前输入行（镜像给工具栏：收藏按钮可用性） */
 const inputLine = ref('')
+
+// —— 自动提示 / Tab 补全 ——
+const suggestions = ref<string[]>([])
+const suggestIndex = ref(0)
+const suggestEl = ref<HTMLDivElement>()
+const suggestPos = ref({ left: 8, top: 8, above: false })
+const suggestStyle = computed(() => ({
+  left: `${suggestPos.value.left}px`,
+  top: `${suggestPos.value.top}px`,
+  transform: suggestPos.value.above ? 'translateY(-100%)' : 'none',
+}))
+/** 补全词元本身与之前的行内容（候选项替换整个词元，不能追加） */
+const completionBase = ref('')
+const completionWord = ref('')
+let completionTimer: number | null = null
+let completionSeq = 0
+
+function sessionRunning(): boolean {
+  return !!session.value?.running
+}
+
+function clearSuggestions(): void {
+  if (completionTimer !== null) {
+    window.clearTimeout(completionTimer)
+    completionTimer = null
+  }
+  completionSeq++
+  suggestions.value = []
+  suggestIndex.value = 0
+  completionBase.value = ''
+  completionWord.value = ''
+}
 
 const session = computed(() => (store.selectedCommandId ? store.shellSessions[store.selectedCommandId] : undefined))
 const dirChoice = computed<ShellDirChoice>(() => store.shellDirs[store.selectedCommandId] ?? 'module')
@@ -131,6 +164,8 @@ function insertPasted(text: string): void {
 /** 输出静默 PROMPT_DELAY 后绘制待输入提示符（会话就绪 / 提交命令 / 收到输出后均会调度） */
 function schedulePrompt(delay = PROMPT_DELAY): void {
   if (promptTimer !== null) window.clearTimeout(promptTimer)
+  // 阻塞指令运行期间不调度提示符：等 shell:done 事件到达后再显示输入提示
+  if (sessionRunning()) return
   promptTimer = window.setTimeout(() => {
     promptTimer = null
     drawPrompt()
@@ -140,6 +175,7 @@ function schedulePrompt(delay = PROMPT_DELAY): void {
 function drawPrompt(): void {
   const t = term
   if (!t || !session.value || attachingSeq !== 0) return
+  if (sessionRunning()) return
   if (promptVisible || inputLine.value) return
   // 光标不在行首（上一段输出未带换行）：先换行，提示符始终顶格
   if (t.buffer.active.cursorX !== 0) t.write('\r\n')
@@ -213,9 +249,13 @@ function setup(): void {
   term.onData(handleData)
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== 'keydown') return true
-    // Esc：关闭右键菜单
+    // Esc：关闭右键菜单 / 补全候选
     if (e.key === 'Escape' && ctxMenu.value) {
       closeCtxMenu()
+      return false
+    }
+    if (e.key === 'Escape' && suggestions.value.length > 0) {
+      clearSuggestions()
       return false
     }
     // Ctrl+C（含 Ctrl+Shift+C）：有选中文本 → 复制并清除选区，不作为 ^C 输入
@@ -247,6 +287,7 @@ function setup(): void {
     } catch {
       /* ignore */
     }
+    if (suggestions.value.length > 0) void positionSuggestions()
   })
   resizeObs.observe(container.value)
 }
@@ -265,6 +306,7 @@ function disposeTerm(): void {
     window.clearTimeout(promptTimer)
     promptTimer = null
   }
+  clearSuggestions()
   inputLine.value = ''
   promptVisible = false
   histIdx = -1
@@ -274,6 +316,11 @@ function disposeTerm(): void {
 // —— 输入处理 ——
 function handleData(d: string): void {
   if (!session.value || !term) return
+  // 候选弹框打开时，回车把当前选中的候选填入输入行（不直接执行）
+  if ((d === '\r' || d === '\n') && suggestions.value.length > 0) {
+    acceptSuggestion()
+    return
+  }
   // 粘贴多行：逐行执行
   if (d.includes('\n') || d.includes('\r')) {
     const parts = d.split(/\r\n|\r|\n/)
@@ -299,6 +346,7 @@ function feed(d: string): void {
       inputLine.value = chars.slice(0, -1).join('')
       const w = charWidth(removed)
       t.write('\b'.repeat(w) + ' '.repeat(w) + '\b'.repeat(w))
+      scheduleSuggest()
       return
     }
     case '\x03':
@@ -313,14 +361,24 @@ function feed(d: string): void {
       schedulePrompt()
       return
     case '\u001b[A':
-      navHistory(-1)
+      if (suggestions.value.length > 0) moveSuggestion(-1)
+      else navHistory(-1)
       return
     case '\u001b[B':
-      navHistory(1)
+      if (suggestions.value.length > 0) moveSuggestion(1)
+      else navHistory(1)
       return
     case '\u001b[C':
     case '\u001b[D':
+      return
     case '\t':
+      void handleTab(false)
+      return
+    case '\u001b[Z':
+      void handleTab(true)
+      return
+    case '\u001b':
+      if (suggestions.value.length > 0) clearSuggestions()
       return
   }
   // 其余控制字符忽略（不可见，避免污染输入行）
@@ -332,6 +390,148 @@ function feed(d: string): void {
   }
   inputLine.value += d
   t.write(d)
+  scheduleSuggest()
+}
+
+// —— 自动提示 / Tab 补全 ——
+function applyCandidate(idx: number): void {
+  const cand = suggestions.value[idx]
+  if (cand === undefined) return
+  const cur = inputLine.value
+  const word = completionWord.value
+  // 始终用候选替换当前已输入词元，绝不追加（避免出现 shut + shutdown = shutshutdown）
+  let next: string
+  if (word && cur.endsWith(word)) {
+    next = cur.slice(0, cur.length - word.length) + cand
+  } else {
+    next = completionBase.value + cand
+  }
+  setInput(next)
+}
+
+function moveSuggestion(delta: number): void {
+  const n = suggestions.value.length
+  if (n === 0) return
+  suggestIndex.value = (suggestIndex.value + delta + n) % n
+}
+
+function acceptSuggestion(): void {
+  const idx = suggestions.value.length === 0 ? -1 : Math.min(suggestIndex.value, suggestions.value.length - 1)
+  if (idx < 0) return
+  const before = inputLine.value
+  applyCandidate(idx)
+  clearSuggestions()
+  // 若输入已是该候选完整内容，回车则直接执行；否则只填入输入行由用户确认
+  if (inputLine.value === before) submit()
+}
+
+function pickSuggestion(idx: number): void {
+  applyCandidate(idx)
+  clearSuggestions()
+  term?.focus()
+}
+
+/** 将候选弹框定位到终端当前输入光标下方/上方对应位置 */
+async function positionSuggestions(): Promise<void> {
+  await nextTick()
+  const wrap = wrapEl.value
+  const host = container.value
+  const t = term
+  if (!wrap || !host || !t) return
+  const screen = host.querySelector('.xterm-screen') as HTMLElement | null
+  if (!screen || t.cols <= 0 || t.rows <= 0) return
+  const wrapRect = wrap.getBoundingClientRect()
+  const sr = screen.getBoundingClientRect()
+  const cellW = sr.width / t.cols
+  const cellH = sr.height / t.rows
+  const cursorLeft = sr.left - wrapRect.left + t.buffer.active.cursorX * cellW
+  const cursorTop = sr.top - wrapRect.top + t.buffer.active.cursorY * cellH
+  const popW = suggestEl.value?.offsetWidth ?? 280
+  const popH = suggestEl.value?.offsetHeight ?? 120
+  const maxLeft = Math.max(8, wrapRect.width - popW - 8)
+  const left = Math.max(8, Math.min(cursorLeft, maxLeft))
+  let top = cursorTop + cellH + 2
+  let above = false
+  if (top + popH > wrapRect.height - 8 && cursorTop - popH - 2 >= 4) {
+    above = true
+    top = cursorTop - 2
+  }
+  suggestPos.value = { left, top, above }
+}
+
+watch(suggestions, (list) => {
+  if (list.length > 0) void positionSuggestions()
+})
+
+/** npm/pnpm/yarn/go 命令上下文：行尾空格后也自动弹出子命令/脚本/main 包提示 */
+function autoSuggestAllowed(line: string): boolean {
+  const seg = line.split(/[|;&]/).pop() ?? ''
+  return /^\s*(npm|pnpm|yarn|go)(\s|$)/i.test(seg)
+}
+
+function scheduleSuggest(delay = 120): void {
+  if (completionTimer !== null) window.clearTimeout(completionTimer)
+  // 输入变化后旧候选立即失效，避免按旧前缀应用导致重复拼接
+  completionSeq++
+  suggestions.value = []
+  suggestIndex.value = 0
+  if (!session.value || !inputLine.value.trim()) return
+  if (/\s$/.test(inputLine.value) && !autoSuggestAllowed(inputLine.value)) return
+  completionTimer = window.setTimeout(() => {
+    completionTimer = null
+    void fetchCompletionNow()
+  }, delay)
+}
+
+async function fetchCompletionNow(): Promise<void> {
+  const line = inputLine.value
+  const seq = ++completionSeq
+  if (!session.value || !line.trim()) {
+    suggestions.value = []
+    suggestIndex.value = 0
+    return
+  }
+  const id = store.selectedCommandId
+  if (!id) return
+  try {
+    const res = await api.CompleteShellLine(id, line)
+    if (seq !== completionSeq || inputLine.value !== line) return
+    if (!res || !res.candidates || res.candidates.length === 0) {
+      suggestions.value = []
+      suggestIndex.value = 0
+      completionBase.value = ''
+      completionWord.value = ''
+      return
+    }
+    completionWord.value = res.word
+    completionBase.value = line.slice(0, line.length - res.word.length)
+    suggestions.value = res.candidates
+    suggestIndex.value = 0
+  } catch {
+    /* 补全失败静默忽略 */
+  }
+}
+
+async function handleTab(back: boolean): Promise<void> {
+  if (!session.value) return
+  if (suggestions.value.length === 0) {
+    if (completionTimer !== null) {
+      window.clearTimeout(completionTimer)
+      completionTimer = null
+    }
+    await fetchCompletionNow()
+    const n = suggestions.value.length
+    if (n === 0) return
+    if (n === 1) {
+      applyCandidate(0)
+      clearSuggestions()
+      return
+    }
+    suggestIndex.value = 0
+    return
+  }
+  // 已有候选时 Tab / Shift+Tab 切换选中的提示内容，回车填入
+  moveSuggestion(back ? -1 : 1)
 }
 
 function navHistory(dir: -1 | 1): void {
@@ -351,6 +551,7 @@ function navHistory(dir: -1 | 1): void {
     }
     if (histIdx < 0) histIdx = 0
   }
+  clearSuggestions()
   setInput(hist[histIdx])
 }
 
@@ -377,14 +578,26 @@ function submit(): void {
   inputLine.value = ''
   histIdx = -1
   draft = ''
+  clearSuggestions()
   const id = store.selectedCommandId
-  if (id && session.value) void runShellLine(id, line)
-  schedulePrompt()
+  const s = session.value
+  if (id && s) {
+    s.running = true
+    void runShellLine(id, line).then((ok) => {
+      if (!ok && s) {
+        s.running = false
+        schedulePrompt()
+      }
+    })
+  } else {
+    schedulePrompt()
+  }
 }
 
 // —— 抽屉操作 ——
 function fillInput(text: string): void {
   if (!session.value) return
+  clearSuggestions()
   setInput(text)
   term?.focus()
 }
@@ -400,9 +613,17 @@ async function submitLine(text: string): Promise<void> {
   t.write(`${PROMPT}${text}\r\n`)
   inputLine.value = ''
   histIdx = -1
+  clearSuggestions()
   const id = store.selectedCommandId
-  if (id) await runShellLine(id, text)
-  schedulePrompt()
+  const s = session.value
+  if (id && s) {
+    s.running = true
+    const ok = await runShellLine(id, text)
+    if (!ok) {
+      s.running = false
+      schedulePrompt()
+    }
+  }
 }
 
 async function starInput(): Promise<void> {
@@ -463,6 +684,7 @@ async function attach(): Promise<void> {
   const t = term
   if (!t) return
   t.reset()
+  clearSuggestions()
   inputLine.value = ''
   promptVisible = false
   histIdx = -1
@@ -491,6 +713,27 @@ async function attach(): Promise<void> {
   }
 }
 
+function onShellDone(ev: ShellDoneEvent): void {
+  if (ev.commandId !== store.selectedCommandId) return
+  const cur = session.value
+  if (cur && ev.sessionId && cur.id !== ev.sessionId) return
+  if (cur) {
+    cur.running = false
+    if (ev.dir) cur.dir = ev.dir
+  }
+  clearSuggestions()
+  drawPromptNow()
+}
+
+/** 指令完成：立即重画提示符（不再等待静默防抖） */
+function drawPromptNow(): void {
+  if (promptTimer !== null) {
+    window.clearTimeout(promptTimer)
+    promptTimer = null
+  }
+  drawPrompt()
+}
+
 function onShellOut(ev: ShellOutEvent): void {
   if (ev.commandId !== store.selectedCommandId) return
   if (attachingSeq !== 0) {
@@ -514,7 +757,7 @@ function writeIncoming(chunk: string): void {
     promptVisible = false
   }
   t.write(chunk)
-  schedulePrompt()
+  if (!sessionRunning()) schedulePrompt()
 }
 
 watch(
@@ -547,6 +790,7 @@ watch(
 onMounted(() => {
   setup()
   eventsOn('shell:out', onShellOut)
+  eventsOn('shell:done', onShellDone)
   if (store.selectedCommandId && store.shellSessions[store.selectedCommandId]) {
     void attach()
   }
@@ -554,6 +798,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   eventsOff('shell:out')
+  eventsOff('shell:done')
   disposeTerm()
 })
 </script>
@@ -609,8 +854,31 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="shell-host-wrap">
+    <div ref="wrapEl" class="shell-host-wrap">
       <div ref="container" class="shell-host"></div>
+
+      <!-- 自动补全候选：默认选中第一条；Enter 填入；Tab / ↑↓ 切换；Esc 关闭 -->
+      <div
+        v-if="session && suggestions.length > 0"
+        ref="suggestEl"
+        class="suggest-pop"
+        :style="suggestStyle"
+        role="listbox"
+      >
+        <div
+          v-for="(c, i) in suggestions"
+          :key="i"
+          class="suggest-item mono"
+          :class="{ on: i === suggestIndex }"
+          role="option"
+          :aria-selected="i === suggestIndex"
+          @mousedown.prevent="pickSuggestion(i)"
+        >
+          <span class="suggest-mark">{{ i === suggestIndex ? '›' : '' }}</span>
+          <span class="suggest-text ellipsis" :title="c">{{ c }}</span>
+        </div>
+        <div class="suggest-foot mono">Enter 填入 · Tab/↑↓ 切换 · Esc 关闭</div>
+      </div>
 
       <!-- 未选模块 -->
       <div v-if="!cmd()" class="shell-empty">
@@ -674,7 +942,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
         </div>
-        <p class="drawer-hint">逐行执行（↑/↓ 翻历史；Ctrl+C 有选中复制、无选中清行；Ctrl+V 粘贴；右键菜单：全选 / 复制 / 粘贴）；全屏程序不可用，任务卡住请点「重启」。</p>
+        <p class="drawer-hint">逐行执行（↑/↓ 翻历史；输入时自动提示当前目录可补全的命令/路径，Tab/↑↓ 切换候选、Enter 填入、Esc 关闭；Ctrl+C 有选中复制、无选中清行；Ctrl+V 粘贴；右键菜单：全选 / 复制 / 粘贴）；全屏程序不可用，任务卡住请点「重启」。</p>
       </div>
 
       <!-- 右键菜单：全选 / 复制 / 粘贴 -->
@@ -754,6 +1022,53 @@ onBeforeUnmount(() => {
 }
 .shell-host :deep(.xterm) {
   height: 100%;
+}
+.suggest-pop {
+  position: absolute;
+  z-index: 6;
+  min-width: 180px;
+  max-width: min(520px, calc(100% - 16px));
+  max-height: 200px;
+  overflow-y: auto;
+  background: var(--surface-2, #111827);
+  border: 1px solid var(--line, #2a3548);
+  border-radius: var(--radius-sm, 4px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  padding: 4px;
+}
+.suggest-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  font-size: 11.5px;
+  color: var(--text-dim, #9aa7bd);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.suggest-item.on,
+.suggest-item:hover {
+  color: #04231b;
+  background: var(--accent, #38f2c8);
+  font-weight: 700;
+}
+.suggest-item.on .suggest-mark {
+  color: #04231b;
+}
+.suggest-mark {
+  width: 10px;
+  flex-shrink: 0;
+  color: var(--accent, #38f2c8);
+}
+.suggest-text {
+  flex: 1;
+}
+.suggest-foot {
+  padding: 4px 6px 2px;
+  font-size: 9.5px;
+  color: var(--text-faint, #6b788d);
+  border-top: 1px solid var(--line-faint, #1f2937);
+  margin-top: 2px;
 }
 .shell-empty {
   position: absolute;

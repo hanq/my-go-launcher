@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { addCommand, selectedWorkspace } from '../store'
+import { addCommand, chooseDirectory, selectedWorkspace } from '../store'
 import type { MainEntry } from '../types'
 
 const props = defineProps<{ workspaceId: string }>()
@@ -9,8 +9,9 @@ const emit = defineEmits<{ (e: 'close'): void }>()
 
 const ws = () => selectedWorkspace()
 
-// 每个入口一个可编辑的默认名（预填模块名）
+// 每个入口一个可编辑的默认名（预填模块名）与工作目录（留空 = mainDir）
 const names = ref<Record<string, string>>({})
+const workDirs = ref<Record<string, string>>({})
 const busy = ref(false)
 const query = ref('')
 
@@ -18,9 +19,11 @@ watch(
   () => props.workspaceId,
   () => {
     names.value = {}
+    workDirs.value = {}
     const w = ws()
     for (const e of w?.mainEntries || []) {
       names.value[e.id] = e.name
+      workDirs.value[e.id] = ''
     }
     query.value = ''
   },
@@ -47,9 +50,19 @@ function commandCount(entryId: string): number {
 async function onAdd(entry: MainEntry): Promise<void> {
   if (busy.value) return
   busy.value = true
-  const ok = await addCommand(props.workspaceId, entry.id, names.value[entry.id] || '')
+  const ok = await addCommand(
+    props.workspaceId,
+    entry.id,
+    names.value[entry.id] || '',
+    (workDirs.value[entry.id] || '').trim(),
+  )
   busy.value = false
   if (!ok) return
+}
+
+async function chooseWorkDir(entry: MainEntry): Promise<void> {
+  const dir = await chooseDirectory()
+  if (dir) workDirs.value[entry.id] = dir
 }
 </script>
 
@@ -77,21 +90,33 @@ async function onAdd(entry: MainEntry): Promise<void> {
 
       <div class="entries">
         <div v-for="e in filteredEntries" :key="e.id" class="entry">
-          <div class="e-info">
-            <div class="e-name mono ellipsis">{{ e.name }}</div>
-            <div class="e-path mono ellipsis">{{ e.mainFile }}</div>
-            <div v-if="commandCount(e.id) > 0" class="badge">{{ commandCount(e.id) }} 条指令</div>
+          <div class="e-row">
+            <div class="e-info">
+              <div class="e-name mono ellipsis">{{ e.name }}</div>
+              <div class="e-path mono ellipsis">{{ e.mainFile }}</div>
+              <div v-if="commandCount(e.id) > 0" class="badge">{{ commandCount(e.id) }} 条指令</div>
+            </div>
+            <div class="e-actions">
+              <input
+                v-model="names[e.id]"
+                class="input name-input"
+                placeholder="指令名（默认模块名）"
+                spellcheck="false"
+              />
+              <button class="btn btn-primary btn-sm" :disabled="busy" @click="onAdd(e)">
+                <Icon name="plus" :size="12" />添加
+              </button>
+            </div>
           </div>
-          <div class="e-actions">
+          <div class="e-workdir">
+            <span class="wd-lbl">工作目录</span>
             <input
-              v-model="names[e.id]"
-              class="input name-input"
-              placeholder="指令名（默认模块名）"
+              v-model="workDirs[e.id]"
+              class="input workdir-input"
+              :placeholder="`留空 = main dir（${e.mainDir}）；可填绝对路径或相对 main dir 路径`"
               spellcheck="false"
             />
-            <button class="btn btn-primary btn-sm" :disabled="busy" @click="onAdd(e)">
-              <Icon name="plus" :size="12" />添加
-            </button>
+            <button class="btn btn-sm" title="选择工作目录" @click="chooseWorkDir(e)">选择</button>
           </div>
         </div>
 
@@ -122,7 +147,7 @@ async function onAdd(entry: MainEntry): Promise<void> {
   justify-content: center;
 }
 .dialog {
-  width: 620px;
+  width: 760px;
   max-height: 80vh;
   display: flex;
   flex-direction: column;
@@ -201,12 +226,35 @@ async function onAdd(entry: MainEntry): Promise<void> {
 }
 .entry {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px 12px;
   background: var(--surface-2);
   border: 1px solid var(--line-faint);
   border-radius: var(--radius-sm);
+}
+.e-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.e-workdir {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wd-lbl {
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--text-faint);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.workdir-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
 }
 .e-info {
   flex: 1;

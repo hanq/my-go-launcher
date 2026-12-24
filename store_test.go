@@ -24,7 +24,7 @@ func TestAddAndUpdateCommandPersists(t *testing.T) {
 	entry := ws.MainEntries[0]
 
 	// 默认名 = 模块名
-	cmd1, err := a.AddCommand(ws.ID, entry.ID, "")
+	cmd1, err := a.AddCommand(ws.ID, entry.ID, "", "")
 	if err != nil {
 		t.Fatalf("AddCommand: %v", err)
 	}
@@ -33,7 +33,7 @@ func TestAddAndUpdateCommandPersists(t *testing.T) {
 	}
 
 	// 同一入口再加一条，自定义名
-	cmd2, err := a.AddCommand(ws.ID, entry.ID, "demo-prod")
+	cmd2, err := a.AddCommand(ws.ID, entry.ID, "demo-prod", "../..")
 	if err != nil {
 		t.Fatalf("AddCommand: %v", err)
 	}
@@ -45,13 +45,14 @@ func TestAddAndUpdateCommandPersists(t *testing.T) {
 	updated, err := a.UpdateCommand(&LaunchCommand{
 		ID:      cmd1.ID,
 		Name:    "renamed",
+		WorkDir: "/tmp/work",
 		EnvVars: EnvMap{"FOO": "bar"},
 		RunArgs: []string{"--x", "1"},
 	})
 	if err != nil {
 		t.Fatalf("UpdateCommand: %v", err)
 	}
-	if updated.Name != "renamed" || updated.EnvVars["FOO"] != "bar" {
+	if updated.Name != "renamed" || updated.WorkDir != "/tmp/work" || updated.EnvVars["FOO"] != "bar" {
 		t.Fatalf("UpdateCommand 返回值错误: %+v", updated)
 	}
 
@@ -65,8 +66,17 @@ func TestAddAndUpdateCommandPersists(t *testing.T) {
 			pc = c
 		}
 	}
-	if pc == nil || pc.Name != "renamed" || pc.EnvVars["FOO"] != "bar" || len(pc.RunArgs) != 2 {
+	if pc == nil || pc.Name != "renamed" || pc.WorkDir != "/tmp/work" || pc.EnvVars["FOO"] != "bar" || len(pc.RunArgs) != 2 {
 		t.Fatalf("配置未持久化: %+v", pc)
+	}
+	var pc2 *LaunchCommand
+	for _, c := range persisted.Commands {
+		if c.ID == cmd2.ID {
+			pc2 = c
+		}
+	}
+	if pc2 == nil || pc2.WorkDir != "../.." {
+		t.Fatalf("创建时指定的工作目录未持久化: %+v", pc2)
 	}
 
 	// 删除
@@ -75,6 +85,24 @@ func TestAddAndUpdateCommandPersists(t *testing.T) {
 	}
 	if got := a.store.Get(ws.ID); len(got.Commands) != 1 {
 		t.Fatalf("删除后应剩 1 条指令，got %d", len(got.Commands))
+	}
+}
+
+func TestReorderWorkspaces(t *testing.T) {
+	a := newTestApp(t)
+	for _, name := range []string{"a", "b", "c"} {
+		ws := &Workspace{ID: name, Name: name, RootPath: "/root/" + name, EnvVars: EnvMap{}}
+		if err := a.store.AddWorkspace(ws); err != nil {
+			t.Fatalf("AddWorkspace: %v", err)
+		}
+	}
+	// 传入顺序 + 遗漏项兜底 + 未知 ID 忽略
+	if err := a.ReorderWorkspaces([]string{"c", "unknown", "a"}); err != nil {
+		t.Fatalf("ReorderWorkspaces: %v", err)
+	}
+	got := a.store.List()
+	if len(got) != 3 || got[0].ID != "c" || got[1].ID != "a" || got[2].ID != "b" {
+		t.Fatalf("重排结果错误: %v", []string{got[0].ID, got[1].ID, got[2].ID})
 	}
 }
 

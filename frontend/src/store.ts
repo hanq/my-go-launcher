@@ -6,8 +6,11 @@ import type {
   LaunchCommand,
   LogEvent,
   LogLine,
+  Orchestration,
+  OrchestrationEvent,
   ProcessInfo,
   RuntimeInfo,
+  ShellDoneEvent,
   ShellExitEvent,
   ShellSessionInfo,
   StatusEvent,
@@ -46,6 +49,8 @@ interface State {
   pendingEcho: { commandId: string; line: string } | null
   loading: boolean
   scanningWorkspaces: Record<string, boolean>
+  /** 最近一次全部启动/停止的编排执行进度 */
+  orchestrationEvent: OrchestrationEvent | null
   error: string
 }
 
@@ -71,6 +76,7 @@ export const store = reactive<State>({
   pendingEcho: null,
   loading: false,
   scanningWorkspaces: {},
+  orchestrationEvent: null,
   error: '',
 })
 
@@ -106,11 +112,20 @@ export function initStore(): void {
       if (ev.mode) found.cmd.mode = ev.mode
     }
   })
+  eventsOn('shell:done', (ev: ShellDoneEvent) => {
+    const cur = store.shellSessions[ev.commandId]
+    if (!cur || (ev.sessionId && cur.id !== ev.sessionId)) return
+    cur.running = false
+    if (ev.dir) cur.dir = ev.dir
+  })
   eventsOn('shell:exit', (ev: ShellExitEvent) => {
     // 会话被重启替换后，旧会话的退出事件不能清掉新会话的状态
     const cur = store.shellSessions[ev.commandId]
     if (cur && ev.sessionId && cur.id !== ev.sessionId) return
     delete store.shellSessions[ev.commandId]
+  })
+  eventsOn('orchestration:progress', (ev: OrchestrationEvent) => {
+    store.orchestrationEvent = ev
   })
 }
 
@@ -186,6 +201,7 @@ export async function refresh(): Promise<void> {
     } else if (store.selectedWorkspaceId) {
       const ws = store.workspaces.find((w) => w.id === store.selectedWorkspaceId)
       if (!ws) selectWorkspace(store.workspaces[0]?.id ?? '')
+      else syncActiveWorkspace(store.selectedWorkspaceId)
     }
     void loadGitBranches(store.selectedWorkspaceId)
     store.ready = true
@@ -196,17 +212,32 @@ export async function refresh(): Promise<void> {
   }
 }
 
+function syncActiveWorkspace(id: string): void {
+  // 后端用于系统关窗（Alt+F4 / 任务栏关闭）时校验当前工作区的运行进程
+  void api.SetActiveWorkspace(id).catch(() => {})
+}
+
 export function selectWorkspace(id: string): void {
   store.selectedWorkspaceId = id
+  syncActiveWorkspace(id)
   const ws = store.workspaces.find((w) => w.id === id)
   const first = ws?.commands[0]
   store.selectedCommandId = first?.id ?? ''
   if (first) loadLog(first.id)
   void loadShellData(id)
   void loadGitBranches(id)
+  void loadOrchestrationState(id)
 }
 
 export function selectCommand(commandId: string): void {
+  const found = commandById(commandId)
+  if (found && store.selectedWorkspaceId !== found.ws.id) {
+    // 跨工作区选中指令时同步切换所属工作区，保证右侧详情与日志归属于同一条指令
+    store.selectedWorkspaceId = found.ws.id
+    syncActiveWorkspace(found.ws.id)
+    void loadShellData(found.ws.id)
+    void loadGitBranches(found.ws.id)
+  }
   store.selectedCommandId = commandId
   loadLog(commandId)
 }
@@ -305,9 +336,9 @@ export async function updateWorkspaceEnv(
 }
 
 // —— 启动指令操作 ——
-export async function addCommand(wsId: string, mainEntryId: string, name: string): Promise<boolean> {
+export async function addCommand(wsId: string, mainEntryId: string, name: string, workDir = ''): Promise<boolean> {
   const ok = await run(async () => {
-    const cmd = await api.AddCommand(wsId, mainEntryId, name)
+    const cmd = await api.AddCommand(wsId, mainEntryId, name, workDir)
     const ws = store.workspaces.find((w) => w.id === wsId)
     if (ws) ws.commands.push(cmd)
     rebuildPatternCache()
@@ -352,6 +383,10 @@ export async function deleteCommand(wsId: string, commandId: string): Promise<bo
     }
   })
   return ok
+}
+
+export async function reorderWorkspaces(orderedIds: string[]): Promise<boolean> {
+  return run(() => api.ReorderWorkspaces(orderedIds))
 }
 
 export async function reorderCommands(wsId: string, orderedIds: string[]): Promise<boolean> {
@@ -405,6 +440,45 @@ export async function startAll(wsId: string): Promise<boolean> {
 
 export async function stopAll(wsId: string): Promise<boolean> {
   return run(() => api.StopAll(wsId))
+}
+
+/** 加载工作区最近一次编排执行进度（launcher 重启后仍能看到上次结果） */
+export async function loadOrchestrationState(wsId: string): Promise<void> {
+  if (!wsId) return
+  try {
+    const ev = await api.GetOrchestrationState(wsId)
+    if (store.selectedWorkspaceId !== wsId) return
+    if (ev) store.orchestrationEvent = ev
+    else if (store.orchestrationEvent?.workspaceId === wsId) store.orchestrationEvent = null
+  } catch {
+    // 忽略：后端尚未就绪
+  }
+}
+
+/** 保存编排配置；成功后刷新工作区数据 */
+export async function saveOrchestration(wsId: string, o: Orchestration): Promise<boolean> {
+  store.error = ''
+  try {
+    await api.SaveOrchestration(wsId, o)
+    await refresh()
+    return true
+  } catch (e: any) {
+    store.error = String(e?.message ?? e)
+    return false
+  }
+}
+
+/** 清除编排配置（恢复为指令列表顺序） */
+export async function resetOrchestration(wsId: string): Promise<boolean> {
+  store.error = ''
+  try {
+    await api.ResetOrchestration(wsId)
+    await refresh()
+    return true
+  } catch (e: any) {
+    store.error = String(e?.message ?? e)
+    return false
+  }
 }
 
 export async function revealPath(path: string): Promise<boolean> {

@@ -11,8 +11,9 @@ type Workspace struct {
 	EnvVars         EnvMap           `json:"envVars"`
 	LogLevelPattern string           `json:"logLevelPattern,omitempty"` // 工作区级日志级别识别正则（指令未设置时生效）
 	CreatedAt       int64            `json:"createdAt"`
-	MainEntries     []*MainEntry     `json:"mainEntries"` // 扫描入库的 main 入口池
-	Commands        []*LaunchCommand `json:"commands"`    // 用户手动添加的启动指令
+	MainEntries     []*MainEntry     `json:"mainEntries"`             // 扫描入库的 main 入口池
+	Commands        []*LaunchCommand `json:"commands"`                // 用户手动添加的启动指令
+	Orchestration   *Orchestration   `json:"orchestration,omitempty"` // 启动/停止编排配置；空 = 按指令列表顺序
 
 	ShellHistory   []string `json:"shellHistory,omitempty"`   // 终端历史指令（时间序，最近执行的在末尾，按工作区共享）
 	ShellFavorites []string `json:"shellFavorites,omitempty"` // 终端收藏指令（按工作区共享）
@@ -42,6 +43,7 @@ type LaunchCommand struct {
 	ModulePath      string   `json:"modulePath"`
 	MainDir         string   `json:"mainDir"`
 	MainFile        string   `json:"mainFile"`
+	WorkDir         string   `json:"workDir,omitempty"` // 运行工作目录；空 = MainDir，相对路径按 MainDir 解析
 	EnvVars         EnvMap   `json:"envVars"`
 	RunArgs         []string `json:"runArgs"`
 	LogLevelPattern string   `json:"logLevelPattern,omitempty"` // 自定义日志级别识别正则（捕获组1/命名组level 为级别词；空=内置识别）
@@ -52,6 +54,41 @@ type LaunchCommand struct {
 	PID      int    `json:"pid"`
 	Mode     string `json:"mode"`
 	ExitCode int    `json:"exitCode"`
+}
+
+// Orchestration 工作区级启动/停止编排。
+// Nodes 引用 LaunchCommand.ID；未出现在 Nodes 中的指令不参与全部启动/停止。
+type Orchestration struct {
+	Nodes []OrchestrationNode `json:"nodes"`
+}
+
+// OrchestrationNode 单个应用在编排中的依赖与等待参数。
+type OrchestrationNode struct {
+	CommandID       string   `json:"commandId"`
+	DependsOn       []string `json:"dependsOn,omitempty"`       // 启动依赖：这些节点先启动
+	StopBefore      []string `json:"stopBefore,omitempty"`      // 停止优先：当前节点必须先于这些节点停止
+	StartWaitMs     int      `json:"startWaitMs,omitempty"`     // 启动后等待毫秒数
+	StopTimeoutMs   int      `json:"stopTimeoutMs,omitempty"`   // 优雅停止等待毫秒数；0 = 默认值
+	ContinueOnError bool     `json:"continueOnError,omitempty"` // 当前步骤失败后是否继续
+}
+
+// OrchestrationStepResult 编排单步执行状态。
+type OrchestrationStepResult struct {
+	CommandID string `json:"commandId"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	Message   string `json:"message,omitempty"`
+	PID       int    `json:"pid,omitempty"`
+}
+
+// OrchestrationEvent 编排执行进度事件。
+type OrchestrationEvent struct {
+	WorkspaceID string                    `json:"workspaceId"`
+	Action      string                    `json:"action"` // start | stop
+	Phase       string                    `json:"phase"`  // running | done
+	Current     string                    `json:"current,omitempty"`
+	Error       string                    `json:"error,omitempty"`
+	Steps       []OrchestrationStepResult `json:"steps"`
 }
 
 // legacyApp 旧版 GoApp 结构，仅用于 state.json 迁移
@@ -91,6 +128,15 @@ func cloneArgs(a []string) []string {
 	return c
 }
 
+func cloneStrings(a []string) []string {
+	if a == nil {
+		return nil
+	}
+	c := make([]string, len(a))
+	copy(c, a)
+	return c
+}
+
 // Clone 深拷贝工作区
 func (w *Workspace) Clone() *Workspace {
 	c := &Workspace{
@@ -119,6 +165,28 @@ func (w *Workspace) Clone() *Workspace {
 			c.Commands = append(c.Commands, cmd.Clone())
 		}
 	}
+	if w.Orchestration != nil {
+		c.Orchestration = w.Orchestration.Clone()
+	}
+	return c
+}
+
+// Clone 深拷贝编排配置
+func (o *Orchestration) Clone() *Orchestration {
+	if o == nil {
+		return nil
+	}
+	c := &Orchestration{Nodes: make([]OrchestrationNode, 0, len(o.Nodes))}
+	for _, n := range o.Nodes {
+		c.Nodes = append(c.Nodes, OrchestrationNode{
+			CommandID:       n.CommandID,
+			DependsOn:       cloneStrings(n.DependsOn),
+			StopBefore:      cloneStrings(n.StopBefore),
+			StartWaitMs:     n.StartWaitMs,
+			StopTimeoutMs:   n.StopTimeoutMs,
+			ContinueOnError: n.ContinueOnError,
+		})
+	}
 	return c
 }
 
@@ -146,6 +214,7 @@ func (c *LaunchCommand) Clone() *LaunchCommand {
 		ModulePath:      c.ModulePath,
 		MainDir:         c.MainDir,
 		MainFile:        c.MainFile,
+		WorkDir:         c.WorkDir,
 		EnvVars:         cloneEnv(c.EnvVars),
 		RunArgs:         cloneArgs(c.RunArgs),
 		LogLevelPattern: c.LogLevelPattern,
