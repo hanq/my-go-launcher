@@ -98,17 +98,8 @@ func (a *App) runningItems(workspaceID string) []string {
 			}
 		}
 	}
-	for _, cid := range a.shell.RunningCommands(workspaceID) {
-		_, c := a.store.FindCommand(cid)
-		label := cid
-		if c != nil {
-			label = c.Name
-			if label == "" {
-				label = cid
-			}
-		}
-		names = append(names, label+"（终端）")
-	}
+	// 终端会话不参与退出保护：PTY 模式下后端只做字节透传，无法感知 shell 内
+	// 是否有命令在执行（已知行为变化，见 shell.go 头注）。
 	return names
 }
 

@@ -31,17 +31,8 @@ func TestRequestQuitBlockedByRunningProcesses(t *testing.T) {
 		t.Fatalf("RequestQuit should be blocked, err=%v", err)
 	}
 
-	// 交互终端中正在执行（未完成）的指令也应阻止退出
-	delete(a.runner.procs, "c1")
-	s := &shellSession{info: ShellSessionInfo{ID: "s1", WorkspaceID: "ws1", CommandID: "c2"}}
-	s.pendingMarkers = []string{shellMarkerPrefix + "1" + shellMarkerSuffix}
-	a.shell.sessions["c2"] = s
-	if names := a.runningItems("ws1"); len(names) != 1 || !strings.Contains(names[0], "idle-app") {
-		t.Fatalf("shell runningItems = %v", names)
-	}
-	if err := a.RequestQuit("ws1"); err == nil {
-		t.Fatal("RequestQuit should be blocked by running shell command")
-	}
+	// 终端会话不参与退出保护：PTY 模式下后端无法感知 shell 内是否有命令在执行
+	//（已知行为变化），故不构造终端阻塞场景。
 
 	// 其他工作区运行不影响当前工作区退出判断
 	if names := a.runningItems("ws-other"); len(names) != 0 {

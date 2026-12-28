@@ -10,8 +10,6 @@ export function ClearShellHistory(arg1:string):Promise<Array<string>>;
 
 export function CloseShellSession(arg1:string):Promise<void>;
 
-export function CompleteShellLine(arg1:string,arg2:string):Promise<main.ShellCompletion>;
-
 export function CreateWorkspace(arg1:string,arg2:string):Promise<main.Workspace>;
 
 export function DeleteCommand(arg1:string,arg2:string):Promise<void>;
@@ -46,7 +44,7 @@ export function KillCommand(arg1:string,arg2:string):Promise<void>;
 
 export function ListWorkspaces():Promise<Array<main.Workspace>>;
 
-export function OpenShellSession(arg1:string,arg2:string,arg3:string):Promise<main.ShellSessionInfo>;
+export function OpenShellSession(arg1:string,arg2:string,arg3:string,arg4:number,arg5:number):Promise<main.ShellSessionInfo>;
 
 export function ReorderCommands(arg1:string,arg2:Array<string>):Promise<void>;
 
@@ -56,13 +54,13 @@ export function RequestQuit(arg1:string):Promise<void>;
 
 export function ResetOrchestration(arg1:string):Promise<void>;
 
+export function ResizeShellSession(arg1:string,arg2:number,arg3:number):Promise<void>;
+
 export function RestartCommand(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function RestartShellSession(arg1:string,arg2:string):Promise<main.ShellSessionInfo>;
 
 export function RevealPath(arg1:string):Promise<void>;
-
-export function RunShellLine(arg1:string,arg2:string):Promise<Array<string>>;
 
 export function SaveOrchestration(arg1:string,arg2:main.Orchestration):Promise<void>;
 
@@ -91,3 +89,5 @@ export function UpdateCommand(arg1:main.LaunchCommand):Promise<main.LaunchComman
 export function UpdateWorkspace(arg1:main.Workspace):Promise<main.Workspace>;
 
 export function ValidateOrchestration(arg1:string,arg2:main.Orchestration):Promise<void>;
+
+export function WriteShellRaw(arg1:string,arg2:string):Promise<void>;

@@ -18,10 +18,6 @@ export function CloseShellSession(arg1) {
   return window['go']['main']['App']['CloseShellSession'](arg1);
 }
 
-export function CompleteShellLine(arg1, arg2) {
-  return window['go']['main']['App']['CompleteShellLine'](arg1, arg2);
-}
-
 export function CreateWorkspace(arg1, arg2) {
   return window['go']['main']['App']['CreateWorkspace'](arg1, arg2);
 }
@@ -90,8 +86,8 @@ export function ListWorkspaces() {
   return window['go']['main']['App']['ListWorkspaces']();
 }
 
-export function OpenShellSession(arg1, arg2, arg3) {
-  return window['go']['main']['App']['OpenShellSession'](arg1, arg2, arg3);
+export function OpenShellSession(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['OpenShellSession'](arg1, arg2, arg3, arg4, arg5);
 }
 
 export function ReorderCommands(arg1, arg2) {
@@ -110,6 +106,10 @@ export function ResetOrchestration(arg1) {
   return window['go']['main']['App']['ResetOrchestration'](arg1);
 }
 
+export function ResizeShellSession(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ResizeShellSession'](arg1, arg2, arg3);
+}
+
 export function RestartCommand(arg1, arg2, arg3) {
   return window['go']['main']['App']['RestartCommand'](arg1, arg2, arg3);
 }
@@ -120,10 +120,6 @@ export function RestartShellSession(arg1, arg2) {
 
 export function RevealPath(arg1) {
   return window['go']['main']['App']['RevealPath'](arg1);
-}
-
-export function RunShellLine(arg1, arg2) {
-  return window['go']['main']['App']['RunShellLine'](arg1, arg2);
 }
 
 export function SaveOrchestration(arg1, arg2) {
@@ -180,4 +176,8 @@ export function UpdateWorkspace(arg1) {
 
 export function ValidateOrchestration(arg1, arg2) {
   return window['go']['main']['App']['ValidateOrchestration'](arg1, arg2);
+}
+
+export function WriteShellRaw(arg1, arg2) {
+  return window['go']['main']['App']['WriteShellRaw'](arg1, arg2);
 }

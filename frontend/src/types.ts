@@ -141,27 +141,12 @@ export interface ShellSessionInfo {
   dir: string
   shell: string
   startedAt: number
-  /** 已提交指令尚未执行完毕（阻塞指令运行中不显示输入提示符） */
-  running?: boolean
 }
 
-/** 终端会话输出事件（字节块） */
+/** 终端会话输出事件（原始字节块 base64，含 VT 转义序列） */
 export interface ShellOutEvent {
   commandId: string
-  data: string
-}
-
-/** 指令执行完毕事件（完成标记触发） */
-export interface ShellDoneEvent {
-  commandId: string
-  sessionId: string
-  dir: string
-}
-
-/** 终端补全结果：word 为当前待替换词元，candidates 为完整替换词元 */
-export interface ShellCompletion {
-  word: string
-  candidates: string[]
+  dataB64: string
 }
 
 /** 关窗被运行中进程阻止事件 */

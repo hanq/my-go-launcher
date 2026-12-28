@@ -269,20 +269,6 @@ export namespace main {
 	        this.reason = source["reason"];
 	    }
 	}
-	export class ShellCompletion {
-	    word: string;
-	    candidates: string[];
-	
-	    static createFrom(source: any = {}) {
-	        return new ShellCompletion(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.word = source["word"];
-	        this.candidates = source["candidates"];
-	    }
-	}
 	export class ShellSessionInfo {
 	    id: string;
 	    workspaceId: string;
@@ -290,7 +276,6 @@ export namespace main {
 	    dir: string;
 	    shell: string;
 	    startedAt: number;
-	    running: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new ShellSessionInfo(source);
@@ -304,7 +289,6 @@ export namespace main {
 	        this.dir = source["dir"];
 	        this.shell = source["shell"];
 	        this.startedAt = source["startedAt"];
-	        this.running = source["running"];
 	    }
 	}
 	export class legacyApp {

@@ -10,7 +10,6 @@ import type {
   OrchestrationEvent,
   ProcessInfo,
   RuntimeInfo,
-  ShellDoneEvent,
   ShellExitEvent,
   ShellSessionInfo,
   StatusEvent,
@@ -111,12 +110,6 @@ export function initStore(): void {
       found.cmd.exitCode = ev.exitCode
       if (ev.mode) found.cmd.mode = ev.mode
     }
-  })
-  eventsOn('shell:done', (ev: ShellDoneEvent) => {
-    const cur = store.shellSessions[ev.commandId]
-    if (!cur || (ev.sessionId && cur.id !== ev.sessionId)) return
-    cur.running = false
-    if (ev.dir) cur.dir = ev.dir
   })
   eventsOn('shell:exit', (ev: ShellExitEvent) => {
     // 会话被重启替换后，旧会话的退出事件不能清掉新会话的状态
@@ -533,11 +526,11 @@ export async function loadGitBranches(workspaceId: string): Promise<void> {
   }
 }
 
-export async function openShellSession(commandId: string, dir: string): Promise<boolean> {
+export async function openShellSession(commandId: string, dir: string, cols = 80, rows = 24): Promise<boolean> {
   const found = commandById(commandId)
   if (!found) return false
   return run(async () => {
-    const info = await api.OpenShellSession(found.ws.id, commandId, dir)
+    const info = await api.OpenShellSession(found.ws.id, commandId, dir, cols, rows)
     if (info) store.shellSessions[commandId] = info
   })
 }
@@ -564,14 +557,14 @@ export async function switchShellDir(commandId: string, dir: string): Promise<bo
   })
 }
 
-/** 提交一行指令（后端写入 Shell stdin 并记录历史），返回是否成功 */
-export async function runShellLine(commandId: string, line: string): Promise<boolean> {
-  const found = commandById(commandId)
-  if (!found) return false
-  return run(async () => {
-    const hist = await api.RunShellLine(commandId, line)
-    if (store.selectedWorkspaceId === found.ws.id) store.shellHistory = hist ?? []
-  })
+/** 向终端透传按键流（原始字节 base64，含控制字符与转义序列；回显/行编辑由远端 shell 负责） */
+export async function writeShellRaw(commandId: string, dataB64: string): Promise<boolean> {
+  return run(() => api.WriteShellRaw(commandId, dataB64))
+}
+
+/** 同步终端尺寸（前端 xterm fit 后调用） */
+export async function resizeShellSession(commandId: string, cols: number, rows: number): Promise<boolean> {
+  return run(() => api.ResizeShellSession(commandId, cols, rows))
 }
 
 /** 请求交互终端回显并执行一条指令（终端面板监听处理；供 Git 管理等面板外入口使用） */

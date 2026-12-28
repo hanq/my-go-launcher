@@ -7,7 +7,6 @@ import type {
   OrchestrationEvent,
   ProcessInfo,
   RuntimeInfo,
-  ShellCompletion,
   ShellSessionInfo,
   Workspace,
 } from './types'
@@ -39,13 +38,13 @@ interface Backend {
   GetLog(commandId: string): Promise<LogLine[]>
   FindProcesses(workspaceId: string, commandId: string): Promise<ProcessInfo[]>
   RevealPath(path: string): Promise<void>
-  OpenShellSession(workspaceId: string, commandId: string, dir: string): Promise<ShellSessionInfo | null>
+  OpenShellSession(workspaceId: string, commandId: string, dir: string, cols: number, rows: number): Promise<ShellSessionInfo | null>
   GetShellSession(commandId: string): Promise<ShellSessionInfo | null>
   CloseShellSession(commandId: string): Promise<void>
   RestartShellSession(commandId: string, dir: string): Promise<ShellSessionInfo | null>
   SwitchShellDir(commandId: string, dir: string): Promise<ShellSessionInfo | null>
-  RunShellLine(commandId: string, line: string): Promise<string[]>
-  CompleteShellLine(commandId: string, line: string): Promise<ShellCompletion>
+  ResizeShellSession(commandId: string, cols: number, rows: number): Promise<void>
+  WriteShellRaw(commandId: string, dataB64: string): Promise<void>
   GetShellBuffer(commandId: string): Promise<string>
   GetShellHistory(workspaceId: string): Promise<string[]>
   ClearShellHistory(workspaceId: string): Promise<string[]>
