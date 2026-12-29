@@ -46,6 +46,8 @@ interface State {
   gitBranches: Record<string, string>
   /** 待交互终端回显并执行的指令（面板外入口：Git 管理按钮等） */
   pendingEcho: { commandId: string; line: string } | null
+  /** 待 ShellPanel 以真实 fitted 尺寸拉起的终端会话（面板外入口） */
+  pendingShellOpen: string | null
   loading: boolean
   scanningWorkspaces: Record<string, boolean>
   /** 最近一次全部启动/停止的编排执行进度 */
@@ -73,6 +75,7 @@ export const store = reactive<State>({
   shellFavorites: [],
   gitBranches: {},
   pendingEcho: null,
+  pendingShellOpen: null,
   loading: false,
   scanningWorkspaces: {},
   orchestrationEvent: null,
@@ -604,8 +607,8 @@ export async function openShellForCommand(commandId: string): Promise<void> {
   if (!found) return
   selectCommand(commandId)
   store.centerTab = 'shell'
+  // 会话由 ShellPanel 在完成首次 fit 后以真实尺寸拉起（避免 80x24 先建后改尺寸的渲染错位）
   if (!store.shellSessions[commandId]) {
-    const choice = store.shellDirs[commandId] ?? 'module'
-    await openShellSession(commandId, shellDirPath(found.cmd, found.ws, choice))
+    store.pendingShellOpen = commandId
   }
 }
