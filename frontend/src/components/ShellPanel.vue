@@ -228,6 +228,16 @@ function bytesEndsWith(buf: Uint8Array, tail: Uint8Array): boolean {
   return true
 }
 
+/** 剥除回放缓冲中的终端查询序列（DA1 `ESC[c`、DSR `ESC[6n` 等）：
+ *  这些序列会触发 xterm 自动应答；重放时（切换模块回来）的应答会作为输入落到
+ *  shell 提示符上，显示为 ^[[?1;2c 之类的可见字符。查询序列对渲染无贡献，可安全剥除。 */
+const QUERY_SEQ_RE = /\x1b\[[0-9;?><=]*[cn]/g
+function stripQuerySequences(bytes: Uint8Array): Uint8Array {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  if (!text.includes('\x1b[')) return bytes
+  return new TextEncoder().encode(text.replace(QUERY_SEQ_RE, ''))
+}
+
 async function attach(): Promise<void> {
   const seq = ++attachSeq
   const id = store.selectedCommandId
@@ -239,13 +249,15 @@ async function attach(): Promise<void> {
   try {
     const b64 = await fetchShellBuffer(id)
     if (seq !== attachSeq || store.selectedCommandId !== id) return
-    const buf = b64ToBytes(b64)
+    // 回放缓冲需剥除终端查询序列（DA1/DSR 等）：重放会让 xterm 重新应答，
+    // 应答文本（如 ^[[?1;2c）会落到 shell 提示符上成为可见字符
+    const buf = stripQuerySequences(b64ToBytes(b64))
     t.write(buf)
     // 回放期间到达的实时输出：仅补写当前指令的块，且与快照尾部比对去重
     let seen = buf
     for (const p of pendingOut.splice(0)) {
       if (p.commandId !== id || !p.dataB64) continue
-      const chunk = b64ToBytes(p.dataB64)
+      const chunk = stripQuerySequences(b64ToBytes(p.dataB64))
       if (bytesEndsWith(seen, chunk)) {
         seen = seen.subarray(0, seen.length - chunk.length)
         continue
