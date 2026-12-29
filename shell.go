@@ -352,12 +352,9 @@ func (m *ShellManager) start(workspaceID, commandID, dir string, cols, rows uint
 	m.sessions[commandID] = s
 	m.mu.Unlock()
 
-	banner := fmt.Sprintf("\x1b[90m── shell 会话 · %s · cwd: %s ──\x1b[0m\r\n", kind, dir)
-	// 仅写入回放缓冲、不作为事件推送：前端在会话就绪后通过 GetShellBuffer 统一回放。
-	// 若同时走事件推送，事件与调用结果/缓冲回放的到达顺序无保证，
-	// 会出现「实时绘制 + 回放」各画一条，打开会话时显示两条横幅。
-	s.appendOut([]byte(banner))
-
+	// 注意：不得向回放缓冲注入任何 Go 侧文本（横幅/cwd 提示）——注入文本位于 PTY 流
+	// 之上，会使 ConPTY 的绝对定位整体偏移一行，shell（PSReadLine）首次重绘即错位到
+	// 顶部。会话信息由前端头部（shell 类型徽标 + cwd）展示。
 	go m.pump(commandID, s)
 	go s.wait()
 
@@ -485,9 +482,6 @@ func (m *ShellManager) SwitchDir(commandID, dir string) (*ShellSessionInfo, erro
 	info := s.info
 	s.mu.Unlock()
 
-	msg := fmt.Sprintf("\x1b[90m── cwd → %s ──\x1b[0m\r\n", clean)
-	s.appendOut([]byte(msg))
-	m.emitOut(commandID, []byte(msg))
 	return &info, nil
 }
 

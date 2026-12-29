@@ -132,9 +132,10 @@ func openSessionStable(t *testing.T, m *ShellManager, cmdID, dir string) *ShellS
 	return nil
 }
 
-// 会话横幅只允许出现在回放缓冲中一次，且不得作为事件推送。
-// 否则「事件实时绘制」与「挂载时缓冲回放」叠加，打开会话会显示两条横幅。
-func TestShellSessionBannerOnce(t *testing.T) {
+// 回放缓冲不得注入任何 Go 侧文本（横幅/cwd 提示）：注入文本位于 PTY 流之上，
+// 会使 ConPTY 的绝对定位整体偏移一行，shell 首次重绘（首条指令回显）错位到顶部。
+// 会话信息由前端头部徽标展示。
+func TestShellSessionNoBannerInjection(t *testing.T) {
 	dir := t.TempDir()
 	var mu sync.Mutex
 	var eventOut bytes.Buffer
@@ -160,8 +161,8 @@ func TestShellSessionBannerOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("回放缓冲解码失败: %v", err)
 	}
-	if n := bytes.Count(raw, []byte("── shell 会话")); n != 1 {
-		t.Fatalf("缓冲中横幅数量 = %d，期望 1，缓冲内容: %q", n, raw)
+	if bytes.Contains(raw, []byte("── shell 会话")) || bytes.Contains(raw, []byte("── cwd")) {
+		t.Fatalf("回放缓冲出现 Go 侧注入文本: %q", raw)
 	}
 	// 横幅不得出现在事件流（shell 原生输出如提示符可以出现）
 	mu.Lock()

@@ -69,63 +69,11 @@ let ctxEl: HTMLElement | null = null
 
 const encoder = new TextEncoder()
 
-// —— 输入就绪门控 ——
-// sidecar 拉起后 PSReadLine/readline 初始化需要数百毫秒，期间的按键回显会错位
-// （首条指令跑到顶部）。先缓冲按键，等 shell 首轮输出静默（或超时兑底）后一并放行。
-let ptyReady = false
-let pendingInput = ''
-let readyTimer: number | null = null
-let forceReadyTimer: number | null = null
-const READY_QUIET_MS = 400
-const READY_MAX_MS = 3000
-
-function markShellActivity(): void {
-  if (ptyReady) return
-  if (readyTimer !== null) window.clearTimeout(readyTimer)
-  readyTimer = window.setTimeout(flushPendingInput, READY_QUIET_MS)
-}
-
-function flushPendingInput(): void {
-  if (ptyReady) return
-  ptyReady = true
-  if (readyTimer !== null) {
-    window.clearTimeout(readyTimer)
-    readyTimer = null
-  }
-  if (forceReadyTimer !== null) {
-    window.clearTimeout(forceReadyTimer)
-    forceReadyTimer = null
-  }
-  const id = store.selectedCommandId
-  if (!id || !session.value || !pendingInput) return
-  const data = pendingInput
-  pendingInput = ''
-  void writeShellRaw(id, bytesToB64(encoder.encode(data)))
-}
-
-function resetInputGate(): void {
-  ptyReady = false
-  pendingInput = ''
-  if (readyTimer !== null) {
-    window.clearTimeout(readyTimer)
-    readyTimer = null
-  }
-  if (forceReadyTimer !== null) {
-    window.clearTimeout(forceReadyTimer)
-    forceReadyTimer = null
-  }
-}
-
 /** 向远端 shell 透传按键流（原始字节 base64）：
- *  行编辑/回显/补全/历史/Ctrl+C 中断全部由远端 shell 原生处理（PTY 驱动）；
- *  shell 未就绪时先缓冲（见输入就绪门控） */
+ *  行编辑/回显/补全/历史/Ctrl+C 中断全部由远端 shell 原生处理（PTY 驱动） */
 function sendRaw(data: string): void {
   const id = store.selectedCommandId
   if (!id || !session.value) return
-  if (!ptyReady) {
-    pendingInput += data
-    return
-  }
   void writeShellRaw(id, bytesToB64(encoder.encode(data)))
 }
 
@@ -259,7 +207,6 @@ function setup(): void {
 }
 
 function disposeTerm(): void {
-  resetInputGate()
   resizeObs?.disconnect()
   resizeObs = null
   ctxEl?.removeEventListener('contextmenu', onContextMenu)
@@ -287,7 +234,6 @@ async function attach(): Promise<void> {
   const t = term
   if (!t) return
   t.reset()
-  resetInputGate()
   if (!id || !store.shellSessions[id]) return
   attachingSeq = seq
   try {
@@ -306,15 +252,6 @@ async function attach(): Promise<void> {
       }
       t.write(chunk)
     }
-    // 输入就绪门控：新会话等首轮输出静默后放行按键；旧会话（5 秒前已启动）直接放行
-    if (Date.now() - (store.shellSessions[id]?.startedAt ?? 0) > 5000) {
-      flushPendingInput()
-    } else {
-      markShellActivity()
-      if (forceReadyTimer === null) {
-        forceReadyTimer = window.setTimeout(flushPendingInput, READY_MAX_MS)
-      }
-    }
   } finally {
     // 只要「挂起」标记仍是自己的序号就清掉（含被新 attach 取代后返回的旧挂载），
     // 避免事件永久滞留 pendingOut
@@ -324,7 +261,6 @@ async function attach(): Promise<void> {
 
 function onShellOut(ev: ShellOutEvent): void {
   if (ev.commandId !== store.selectedCommandId) return
-  markShellActivity()
   if (attachingSeq !== 0) {
     pendingOut.push({ commandId: ev.commandId, dataB64: ev.dataB64 })
     return
@@ -459,9 +395,6 @@ onBeforeUnmount(() => {
   <div class="shell-panel panel panel-accent">
     <div class="shell-head">
       <div class="shell-head-row">
-        <span class="section-title">
-          <Icon name="terminal" :size="12" /> 交互终端
-        </span>
         <span class="badge" :class="{ run: !!session }">{{ shellLabel }}</span>
         <span v-if="session" class="shell-cwd mono ellipsis" :title="session.dir">{{ session.dir }}</span>
         <div class="grow"></div>
