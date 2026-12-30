@@ -50,26 +50,83 @@ export interface Workspace {
   orchestration?: Orchestration | null
 }
 
-/** 编排配置：节点引用 LaunchCommand.ID；未列出的指令不参与全部启动/停止 */
+/** 编排配置：线性管道，steps 按顺序执行；检测步骤内联通用 Probe 配置 */
 export interface Orchestration {
-  nodes: OrchestrationNode[]
+  steps: OrchestrationStep[]
+  /** 可选显式停止顺序（commandId）；空 = command 步骤倒序 */
+  stopOrder?: string[]
 }
 
+/** 旧版 DAG 节点类型（仅兼容历史文件类型引用） */
 export interface OrchestrationNode {
   commandId: string
-  /** 启动依赖：这些节点先启动 */
   dependsOn?: string[]
-  /** 停止优先：当前节点必须先于这些节点停止 */
   stopBefore?: string[]
   startWaitMs?: number
   stopTimeoutMs?: number
   continueOnError?: boolean
 }
 
+export interface OrchestrationStep {
+  id: string
+  kind: 'command' | 'probe' | string
+  commandId?: string
+  probe?: Probe
+  /** 可选：目标步骤不在本次管道时跳过该检测 */
+  whenStepId?: string
+  startWaitMs?: number
+  stopTimeoutMs?: number
+  continueOnError?: boolean
+}
+
+export interface Probe {
+  name?: string
+  type: 'nats' | 'http' | 'tcp' | string
+  timeoutMs?: number
+  intervalMs?: number
+  nats?: NATSProbe
+  http?: HTTPProbe
+  tcp?: TCPProbe
+}
+
+export interface NATSAuth {
+  user?: string
+  password?: string
+  token?: string
+}
+
+export interface PayloadMatch {
+  mode: 'any' | 'contains' | 'jsonEquals' | 'regex' | string
+  path?: string
+  value?: string
+}
+
+export interface NATSProbe {
+  url: string
+  auth?: NATSAuth
+  subject: string
+  match?: PayloadMatch
+  freshnessMs?: number
+}
+
+export interface HTTPProbe {
+  url: string
+  method?: string
+  headers?: Record<string, string>
+  expectedStatus?: number[]
+}
+
+export interface TCPProbe {
+  address: string
+}
+
 export interface OrchestrationStepResult {
-  commandId: string
+  stepId: string
+  kind: 'command' | 'probe' | string
+  commandId?: string
+  probeId?: string
   name: string
-  status: 'pending' | 'starting' | 'waiting' | 'running' | 'stopping' | 'stopped' | 'skipped' | 'failed' | string
+  status: 'pending' | 'starting' | 'waiting' | 'running' | 'passed' | 'stopping' | 'stopped' | 'skipped' | 'failed' | string
   message?: string
   pid?: number
 }

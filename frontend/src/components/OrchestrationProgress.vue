@@ -11,6 +11,7 @@ const statusLabel: Record<string, string> = {
   pending: '等待',
   starting: '启动中',
   waiting: '等待中',
+  passed: '已通过',
   running: '运行中',
   stopping: '停止中',
   stopped: '已停止',
@@ -41,8 +42,9 @@ function close(): void {
       </button>
     </div>
     <div class="op-steps">
-      <div v-for="s in ev.steps" :key="s.commandId" class="op-step" :class="s.status">
+      <div v-for="s in ev.steps" :key="s.stepId" class="op-step" :class="s.status">
         <span class="op-dot"></span>
+        <span v-if="s.kind === 'probe'" class="op-kind">检测</span>
         <span class="op-name ellipsis">{{ s.name }}</span>
         <span class="op-status mono">{{ label(s.status) }}</span>
         <span v-if="s.message" class="op-msg ellipsis" :title="s.message">{{ s.message }}</span>
@@ -149,6 +151,17 @@ function close(): void {
 }
 .op-step.failed .op-dot {
   background: var(--danger);
+}
+.op-step.passed .op-dot {
+  background: var(--accent);
+}
+.op-kind {
+  padding: 0 4px;
+  font-size: 8.5px;
+  color: var(--warn);
+  border: 1px solid rgba(255, 196, 84, 0.35);
+  border-radius: 3px;
+  flex-shrink: 0;
 }
 .op-step.stopped .op-dot {
   background: var(--text-dim);
