@@ -33,19 +33,35 @@ var genericProcessNames = map[string]bool{
 	"powershell": true, "explorer": true, "code": true, "git": true,
 }
 
+// peerAnchor 同工作区其他指令的锚点：该指令拉起的子进程（如 base-app 拉起 panel-app）
+// 也属于当前指令可能的进程来源。managedPID 非 0 表示本实例 Runner 正在托管的进程；
+// 否则回退到 peer.cmd.LastPID（同样经过 PID 复用校验）。
+type peerAnchor struct {
+	cmd        *LaunchCommand
+	managedPID int
+}
+
 // discoverCommandProcesses 扫描系统进程表，找出属于该启动指令的进程。
 // 不依赖持久化的 LastPID：手动启动、其他工具启动、启动器闪退遗留的进程都能识别。
 // exclude 用于排除本实例 Runner 正在托管的 PID（由 Runner 自己负责停止）。
+// peers 为同工作区其他指令的进程树锚点：其子进程只有命中本指令特征（同名可执行文件、
+// 主目录/命令行/工作目录/启动器环境变量）才归入本指令，避免误杀兄弟应用。
 // anchorPIDs 为额外可信锚点（如当前托管 PID），其子进程树也会被识别。
-func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool, anchorPIDs ...int) []ProcessInfo {
+func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool, peers []peerAnchor, anchorPIDs ...int) []ProcessInfo {
 	procs, err := listSystemProcesses()
 	if err != nil {
 		return nil
 	}
+	return discoverCommandProcessesFromProcs(cmd, procs, exclude, peers, anchorPIDs...)
+}
+
+// discoverCommandProcessesFromProcs 是 discoverCommandProcesses 的纯函数版本，便于单测。
+func discoverCommandProcessesFromProcs(cmd *LaunchCommand, procs []systemProcess, exclude map[int]bool, peers []peerAnchor, anchorPIDs ...int) []ProcessInfo {
 	names := commandProcessNames(cmd)
 	self, _ := os.Executable()
 	self = normPath(self)
 	descendants := commandDescendantPIDs(cmd, procs, anchorPIDs)
+	peerDescendants := peerDescendantPIDs(procs, peers)
 
 	out := make([]ProcessInfo, 0, 4)
 	for _, p := range procs {
@@ -60,6 +76,9 @@ func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool, anchorPI
 		if reason == "" && descendants[p.PID] {
 			reason = "已记录进程的子进程树"
 		}
+		if reason == "" && peerDescendants[p.PID] && matchesPeerDescendant(cmd, names, p) {
+			reason = "同工作区托管进程的子进程树"
+		}
 		if reason == "" {
 			continue
 		}
@@ -72,6 +91,39 @@ func discoverCommandProcesses(cmd *LaunchCommand, exclude map[int]bool, anchorPI
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
 	return out
+}
+
+// peerDescendantPIDs 计算同工作区其他指令锚点的后代集合。
+// 锚点来源：当前托管 PID（可信），或无托管 PID 时的 peer.LastPID（校验 PID 复用）。
+func peerDescendantPIDs(procs []systemProcess, peers []peerAnchor) map[int]bool {
+	byPID := make(map[int]systemProcess, len(procs))
+	for _, p := range procs {
+		byPID[p.PID] = p
+	}
+	anchors := make(map[int]bool, len(peers)*2)
+	for _, peer := range peers {
+		if peer.managedPID > 0 {
+			anchors[peer.managedPID] = true
+		}
+		if peer.cmd != nil && peer.cmd.LastPID > 0 {
+			p, exists := byPID[peer.cmd.LastPID]
+			if !exists || exeStem(normPath(p.Executable)) == "go" {
+				anchors[peer.cmd.LastPID] = true
+			}
+		}
+	}
+	return descendantPIDsOf(procs, anchors)
+}
+
+// matchesPeerDescendant 仅在同工作区其他指令的子进程命中本指令特征时归入本指令。
+// 典型场景：base-app 拉起 E:\FakeBinray\panel-app.exe，不在 panel-app 指令目录下，
+// 但可执行文件名 panel-app 与指令名一致。
+func matchesPeerDescendant(cmd *LaunchCommand, names map[string]bool, p systemProcess) bool {
+	stem := exeStem(normPath(p.Executable))
+	if stem != "" && names[stem] {
+		return true
+	}
+	return matchCommandProcess(cmd, names, p) != ""
 }
 
 // commandDescendantPIDs 计算已记录进程（历史 LastPID / 当前托管 PID）的下级进程集合。
@@ -96,7 +148,14 @@ func commandDescendantPIDs(cmd *LaunchCommand, procs []systemProcess, extraAncho
 	if len(anchors) == 0 {
 		return nil
 	}
+	return descendantPIDsOf(procs, anchors)
+}
 
+// descendantPIDsOf 计算给定锚点集合的全部后代 PID（不含锚点自身）。
+func descendantPIDsOf(procs []systemProcess, anchors map[int]bool) map[int]bool {
+	if len(anchors) == 0 {
+		return nil
+	}
 	parents := make(map[int]int, len(procs))
 	for _, p := range procs {
 		if p.PID > 0 {

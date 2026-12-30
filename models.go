@@ -56,25 +56,85 @@ type LaunchCommand struct {
 	ExitCode int    `json:"exitCode"`
 }
 
-// Orchestration 工作区级启动/停止编排。
-// Nodes 引用 LaunchCommand.ID；未出现在 Nodes 中的指令不参与全部启动/停止。
+// Orchestration 工作区级启动/停止编排（线性管道）。
+// Steps 按数组顺序执行；检测步骤内联 Probe 配置，通用且不绑定具体项目。
 type Orchestration struct {
-	Nodes []OrchestrationNode `json:"nodes"`
+	Steps     []OrchestrationStep `json:"steps,omitempty"`
+	StopOrder []string            `json:"stopOrder,omitempty"` // 可选：显式停止顺序（commandID）；空 = command 步骤倒序
+	// 旧版字段：仅用于读取旧 state.json 并迁移到 Steps，保存时清空。
+	Nodes []OrchestrationNode `json:"nodes,omitempty"`
 }
 
-// OrchestrationNode 单个应用在编排中的依赖与等待参数。
+// OrchestrationStep 管道中的一个步骤：启动命令或执行检测。
+type OrchestrationStep struct {
+	ID              string `json:"id"`
+	Kind            string `json:"kind"` // command | probe
+	CommandID       string `json:"commandId,omitempty"`
+	Probe           *Probe `json:"probe,omitempty"`
+	WhenStepID      string `json:"whenStepId,omitempty"` // 可选：目标步骤不在本次管道时跳过
+	StartWaitMs     int    `json:"startWaitMs,omitempty"`
+	StopTimeoutMs   int    `json:"stopTimeoutMs,omitempty"`
+	ContinueOnError bool   `json:"continueOnError,omitempty"`
+}
+
+// Probe 通用检测配置。
+type Probe struct {
+	Name       string     `json:"name,omitempty"`
+	Type       string     `json:"type"` // nats | http | tcp
+	TimeoutMs  int        `json:"timeoutMs,omitempty"`
+	IntervalMs int        `json:"intervalMs,omitempty"`
+	NATS       *NATSProbe `json:"nats,omitempty"`
+	HTTP       *HTTPProbe `json:"http,omitempty"`
+	TCP        *TCPProbe  `json:"tcp,omitempty"`
+}
+
+type NATSProbe struct {
+	URL         string        `json:"url"`
+	Auth        *NATSAuth     `json:"auth,omitempty"`
+	Subject     string        `json:"subject"`
+	Match       *PayloadMatch `json:"match,omitempty"`
+	FreshnessMs int           `json:"freshnessMs,omitempty"`
+}
+
+type NATSAuth struct {
+	User     string `json:"user,omitempty"`
+	Password string `json:"password,omitempty"`
+	Token    string `json:"token,omitempty"`
+}
+
+type PayloadMatch struct {
+	Mode  string `json:"mode"` // any | contains | jsonEquals | regex
+	Path  string `json:"path,omitempty"`
+	Value string `json:"value,omitempty"`
+}
+
+type HTTPProbe struct {
+	URL            string            `json:"url"`
+	Method         string            `json:"method,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	ExpectedStatus []int             `json:"expectedStatus,omitempty"`
+}
+
+type TCPProbe struct {
+	Address string `json:"address"`
+}
+
+// OrchestrationNode 旧版 DAG 节点，仅用于旧 state.json 反序列化与迁移。
 type OrchestrationNode struct {
 	CommandID       string   `json:"commandId"`
-	DependsOn       []string `json:"dependsOn,omitempty"`       // 启动依赖：这些节点先启动
-	StopBefore      []string `json:"stopBefore,omitempty"`      // 停止优先：当前节点必须先于这些节点停止
-	StartWaitMs     int      `json:"startWaitMs,omitempty"`     // 启动后等待毫秒数
-	StopTimeoutMs   int      `json:"stopTimeoutMs,omitempty"`   // 优雅停止等待毫秒数；0 = 默认值
-	ContinueOnError bool     `json:"continueOnError,omitempty"` // 当前步骤失败后是否继续
+	DependsOn       []string `json:"dependsOn,omitempty"`
+	StopBefore      []string `json:"stopBefore,omitempty"`
+	StartWaitMs     int      `json:"startWaitMs,omitempty"`
+	StopTimeoutMs   int      `json:"stopTimeoutMs,omitempty"`
+	ContinueOnError bool     `json:"continueOnError,omitempty"`
 }
 
-// OrchestrationStepResult 编排单步执行状态。
+// OrchestrationStepResult 编排单步执行状态（command 或 probe）。
 type OrchestrationStepResult struct {
-	CommandID string `json:"commandId"`
+	StepID    string `json:"stepId"`
+	Kind      string `json:"kind"`
+	CommandID string `json:"commandId,omitempty"`
+	ProbeID   string `json:"probeId,omitempty"`
 	Name      string `json:"name"`
 	Status    string `json:"status"`
 	Message   string `json:"message,omitempty"`
@@ -171,12 +231,62 @@ func (w *Workspace) Clone() *Workspace {
 	return c
 }
 
+func cloneProbe(p *Probe) *Probe {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	if p.NATS != nil {
+		n := *p.NATS
+		if p.NATS.Auth != nil {
+			a := *p.NATS.Auth
+			n.Auth = &a
+		}
+		if p.NATS.Match != nil {
+			m := *p.NATS.Match
+			n.Match = &m
+		}
+		c.NATS = &n
+	}
+	if p.HTTP != nil {
+		h := *p.HTTP
+		if p.HTTP.Headers != nil {
+			h.Headers = make(map[string]string, len(p.HTTP.Headers))
+			for k, v := range p.HTTP.Headers {
+				h.Headers[k] = v
+			}
+		}
+		if p.HTTP.ExpectedStatus != nil {
+			h.ExpectedStatus = append([]int(nil), p.HTTP.ExpectedStatus...)
+		}
+		c.HTTP = &h
+	}
+	if p.TCP != nil {
+		t := *p.TCP
+		c.TCP = &t
+	}
+	return &c
+}
+
+func cloneStep(s OrchestrationStep) OrchestrationStep {
+	c := s
+	c.Probe = cloneProbe(s.Probe)
+	return c
+}
+
 // Clone 深拷贝编排配置
 func (o *Orchestration) Clone() *Orchestration {
 	if o == nil {
 		return nil
 	}
-	c := &Orchestration{Nodes: make([]OrchestrationNode, 0, len(o.Nodes))}
+	c := &Orchestration{
+		Steps:     make([]OrchestrationStep, 0, len(o.Steps)),
+		StopOrder: cloneStrings(o.StopOrder),
+		Nodes:     make([]OrchestrationNode, 0, len(o.Nodes)),
+	}
+	for _, s := range o.Steps {
+		c.Steps = append(c.Steps, cloneStep(s))
+	}
 	for _, n := range o.Nodes {
 		c.Nodes = append(c.Nodes, OrchestrationNode{
 			CommandID:       n.CommandID,

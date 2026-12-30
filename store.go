@@ -68,6 +68,9 @@ func (s *Store) load() {
 	// 旧版迁移：apps → mainEntries + commands
 	for _, w := range d.Workspaces {
 		s.migrate(w)
+		if w.Orchestration != nil {
+			w.Orchestration = normalizeOrchestration(w.Orchestration)
+		}
 	}
 	s.data = &d
 }

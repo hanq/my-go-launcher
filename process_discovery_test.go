@@ -89,6 +89,60 @@ func TestCommandDescendantPIDs(t *testing.T) {
 	}
 }
 
+// 同工作区其他指令（如 base-app）拉起的同名进程应被识别，同时不误伤兄弟应用与无关进程。
+func TestDiscoverPeerDescendantProcesses(t *testing.T) {
+	moduleRoot := t.TempDir()
+	fakeDir := t.TempDir()
+	cmd := &LaunchCommand{
+		ID:         "panel123",
+		Name:       "enter/panel-app",
+		MainDir:    filepath.Join(moduleRoot, "enter", "panel-app"),
+		ModuleDir:  moduleRoot,
+		ModulePath: "timp",
+		MainFile:   filepath.Join(moduleRoot, "enter", "panel-app", "main.go"),
+	}
+	baseCmd := &LaunchCommand{ID: "base456", Name: "enter/base-app", ModuleDir: moduleRoot}
+	procs := []systemProcess{
+		{PID: 10, ParentPID: 1, Executable: `C:\Go\bin\go.exe`},
+		{PID: 11, ParentPID: 10, Executable: filepath.Join(os.TempDir(), "go-build1", "b001", "exe", "base-app.exe")},
+		{PID: 12, ParentPID: 11, Executable: filepath.Join(fakeDir, "panel-app.exe")},
+		{PID: 13, ParentPID: 11, Executable: filepath.Join(fakeDir, "open-api.exe")},
+		{PID: 14, ParentPID: 1, Executable: filepath.Join(os.TempDir(), "unrelated", "panel-app.exe")},
+	}
+	peers := []peerAnchor{{cmd: baseCmd, managedPID: 10}}
+	found := discoverCommandProcessesFromProcs(cmd, procs, nil, peers)
+	byPID := map[int]ProcessInfo{}
+	for _, p := range found {
+		byPID[p.PID] = p
+	}
+	p, ok := byPID[12]
+	if !ok {
+		t.Fatalf("应识别 base-app 子进程 panel-app.exe，结果: %+v", found)
+	}
+	if p.Reason != "同工作区托管进程的子进程树" {
+		t.Fatalf("匹配原因错误: %q", p.Reason)
+	}
+	if _, ok := byPID[13]; ok {
+		t.Fatalf("不应把兄弟应用 open-api.exe 归入 panel-app: %+v", found)
+	}
+	if _, ok := byPID[14]; ok {
+		t.Fatalf("不应把无关目录的同名进程归入: %+v", found)
+	}
+}
+
+// 同工作区锚点 LastPID 被非 go 进程复用时不得把它的子进程算进来
+func TestPeerAnchorLastPIDReuseGuard(t *testing.T) {
+	procs := []systemProcess{
+		{PID: 20, ParentPID: 1, Executable: `C:\Windows\notepad.exe`},
+		{PID: 21, ParentPID: 20, Executable: `C:\Temp\panel-app.exe`},
+	}
+	peers := []peerAnchor{{cmd: &LaunchCommand{ID: "base", LastPID: 20}}}
+	desc := peerDescendantPIDs(procs, peers)
+	if desc[21] {
+		t.Fatalf("复用 PID 不应命中: %v", desc)
+	}
+}
+
 // 路径包含匹配必须带边界，app 不能命中 app2
 func TestContainsPathBoundary(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "app")

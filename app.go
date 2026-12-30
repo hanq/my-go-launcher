@@ -20,17 +20,23 @@ type App struct {
 	store       *Store
 	runner      *Runner
 	shell       *ShellManager
-	done        chan struct{}
+	done         chan struct{}
 	shutdownOnce sync.Once
 	activeMu     sync.Mutex
 	activeWsID   string // 前端当前选中的工作区（用于关窗时校验运行中进程）
-	orchMu      sync.Mutex // 串行化全部启动/全部停止编排
+	orchRunMu    sync.Mutex
+	orchRuns    map[string]*orchRun
 	orchStateMu sync.Mutex
 	orchState   map[string]OrchestrationEvent
 }
 
+type orchRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 func NewApp() *App {
-	a := &App{done: make(chan struct{}), orchState: map[string]OrchestrationEvent{}}
+	a := &App{done: make(chan struct{}), orchState: map[string]OrchestrationEvent{}, orchRuns: map[string]*orchRun{}}
 	a.store = NewStore()
 	a.runner = NewRunner(a.emit)
 	a.runner.SetOnExit(a.onCommandExit)
@@ -124,14 +130,34 @@ func (a *App) beforeClose(_ context.Context) bool {
 		a.emit("quit:blocked", QuitBlockedEvent{Names: names})
 		return true
 	}
+	a.cancelAllOrchestrations()
 	a.stopChildren()
 	return false
+}
+
+func (a *App) cancelAllOrchestrations() {
+	a.orchRunMu.Lock()
+	runs := make([]*orchRun, 0, len(a.orchRuns))
+	for _, r := range a.orchRuns {
+		runs = append(runs, r)
+	}
+	a.orchRunMu.Unlock()
+	for _, r := range runs {
+		r.cancel()
+	}
+	for _, r := range runs {
+		select {
+		case <-r.done:
+		case <-time.After(3 * time.Second):
+		}
+	}
 }
 
 // shutdown 退出时停止所有子进程与会话并保存窗口状态，避免遗留孤儿进程。
 // 先杀进程再做窗口状态存取，避免窗口销毁后 runtime 调用异常导致清理被跳过。
 func (a *App) shutdown(ctx context.Context) {
 	a.shutdownOnce.Do(func() {
+		a.cancelAllOrchestrations()
 		a.stopChildren()
 		close(a.done)
 		a.saveWindowState(ctx)
@@ -260,7 +286,7 @@ func (a *App) GetRuntimeInfo() map[string]string {
 		"os":      runtime.GOOS,
 		"arch":    runtime.GOARCH,
 		"go":      runtime.Version(),
-		"version": "0.2.2",
+		"version": "0.3.0",
 	}
 }
 
@@ -541,7 +567,7 @@ func (a *App) StopCommand(workspaceID, commandID string) error {
 // FindProcesses 在系统进程表中查找与该指令匹配的进程。
 // 不依赖持久化的 LastPID：手动启动、其他工具启动、启动器闪退遗留都能识别。
 func (a *App) FindProcesses(workspaceID, commandID string) ([]ProcessInfo, error) {
-	_, cmd := a.store.FindCommand(commandID)
+	ws, cmd := a.store.FindCommand(commandID)
 	if cmd == nil {
 		return nil, fmt.Errorf("启动指令不存在")
 	}
@@ -550,7 +576,22 @@ func (a *App) FindProcesses(workspaceID, commandID string) ([]ProcessInfo, error
 	if managedPID > 0 {
 		exclude[managedPID] = true
 	}
-	return discoverCommandProcesses(cmd, exclude, managedPID), nil
+	return discoverCommandProcesses(cmd, exclude, a.workspacePeerAnchors(ws, commandID), managedPID), nil
+}
+
+// workspacePeerAnchors 收集同工作区其他指令的锚点，用于识别被其拉起的进程（如 base-app 拉起 panel-app）。
+func (a *App) workspacePeerAnchors(ws *Workspace, commandID string) []peerAnchor {
+	if ws == nil {
+		return nil
+	}
+	out := make([]peerAnchor, 0, len(ws.Commands))
+	for _, c := range ws.Commands {
+		if c.ID == commandID {
+			continue
+		}
+		out = append(out, peerAnchor{cmd: c, managedPID: a.runner.ManagedPID(c.ID)})
+	}
+	return out
 }
 
 // KillCommand 强制结束该指令在系统中的所有相关进程。
@@ -572,7 +613,7 @@ func (a *App) KillCommand(workspaceID, commandID string) error {
 	if managedPID > 0 {
 		exclude[managedPID] = true
 	}
-	procs := discoverCommandProcesses(cmd, exclude, managedPID)
+	procs := discoverCommandProcesses(cmd, exclude, a.workspacePeerAnchors(ws, commandID), managedPID)
 
 	// 旧版本写入的 LastPID：扫描不到时兜底一次，避免升级后残留进程无法清理
 	if len(procs) == 0 && cmd.LastPID > 0 && cmd.LastPID != managedPID && processExists(cmd.LastPID) {
@@ -652,21 +693,44 @@ func (a *App) RestartCommand(workspaceID, commandID, mode string) error {
 	return a.start(commandID, mode)
 }
 
-// StartAll 一键按编排顺序启动工作区应用；未配置编排时按指令列表顺序。
+// StartAll 一键按管道顺序启动工作区应用；未配置编排时按指令列表顺序。
 func (a *App) StartAll(workspaceID string) (map[string]string, error) {
-	a.orchMu.Lock()
-	defer a.orchMu.Unlock()
 	ws := a.store.Get(workspaceID)
 	if ws == nil {
 		return nil, fmt.Errorf("工作区不存在")
 	}
-	return a.startAllOrchestrated(ws)
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &orchRun{cancel: cancel, done: make(chan struct{})}
+	a.orchRunMu.Lock()
+	if a.orchRuns == nil {
+		a.orchRuns = map[string]*orchRun{}
+	}
+	if _, exists := a.orchRuns[workspaceID]; exists {
+		a.orchRunMu.Unlock()
+		cancel()
+		return nil, fmt.Errorf("编排正在执行")
+	}
+	a.orchRuns[workspaceID] = run
+	a.orchRunMu.Unlock()
+	defer func() {
+		cancel()
+		a.orchRunMu.Lock()
+		delete(a.orchRuns, workspaceID)
+		a.orchRunMu.Unlock()
+		close(run.done)
+	}()
+	return a.startAllOrchestrated(ctx, ws)
 }
 
-// StopAll 一键按编排停止顺序关闭工作区应用；未配置编排时按指令列表顺序。
+// StopAll 先取消正在进行的启动管道（如检测等待），再按停止顺序关闭应用。
 func (a *App) StopAll(workspaceID string) error {
-	a.orchMu.Lock()
-	defer a.orchMu.Unlock()
+	a.orchRunMu.Lock()
+	run := a.orchRuns[workspaceID]
+	a.orchRunMu.Unlock()
+	if run != nil {
+		run.cancel()
+		<-run.done
+	}
 	ws := a.store.Get(workspaceID)
 	if ws == nil {
 		return fmt.Errorf("工作区不存在")
