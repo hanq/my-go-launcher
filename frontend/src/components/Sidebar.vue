@@ -28,7 +28,38 @@ const emit = defineEmits<{
   (e: 'collapse'): void
 }>()
 
-const expanded = ref<Record<string, boolean>>({})
+const EXPANDED_KEY = 'gl.sidebar.expanded'
+
+function loadExpanded(): Record<string, boolean> | null {
+  try {
+    const raw = localStorage.getItem(EXPANDED_KEY)
+    if (raw === null) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const out: Record<string, boolean> = {}
+    for (const [id, open] of Object.entries(parsed)) {
+      if (open === true) out[id] = true
+    }
+    return out
+  } catch {
+    return null
+  }
+}
+
+function saveExpanded(): void {
+  try {
+    localStorage.setItem(EXPANDED_KEY, JSON.stringify(expanded.value))
+  } catch {
+    /* ignore */
+  }
+}
+
+const loadedExpanded = loadExpanded()
+const expanded = ref<Record<string, boolean>>(loadedExpanded ?? {})
+if (loadedExpanded === null && store.selectedWorkspaceId) {
+  expanded.value[store.selectedWorkspaceId] = true
+  saveExpanded()
+}
 
 function toggle(ws: Workspace): void {
   // 已选中且已展开 → 收起；否则展开并选中
@@ -38,13 +69,17 @@ function toggle(ws: Workspace): void {
     expanded.value[ws.id] = true
     selectWorkspace(ws.id)
   }
+  saveExpanded()
 }
 
 // 选中工作区时自动展开（含初始加载与切换）
 watch(
   () => store.selectedWorkspaceId,
   (id) => {
-    if (id) expanded.value[id] = true
+    if (id && !expanded.value[id]) {
+      expanded.value[id] = true
+      saveExpanded()
+    }
   },
 )
 
@@ -54,6 +89,11 @@ function isRunning(cmd: LaunchCommand): boolean {
 
 function runningCount(ws: Workspace): number {
   return ws.commands.filter(isRunning).length
+}
+
+function orchestrationRunning(ws: Workspace): boolean {
+  const ev = store.orchestrationEvent
+  return !!ev && ev.workspaceId === ws.id && ev.phase !== 'done'
 }
 
 function isScanning(ws: Workspace): boolean {
@@ -75,12 +115,12 @@ async function onKillProcesses(cmd: LaunchCommand): Promise<void> {
 }
 
 async function onStartAll(ws: Workspace): Promise<void> {
-  if (ws.commands.length === 0 || runningCount(ws) >= ws.commands.length) return
+  if (orchestrationRunning(ws) || ws.commands.length === 0 || runningCount(ws) >= ws.commands.length) return
   await startAll(ws.id)
 }
 
 async function onStopAll(ws: Workspace): Promise<void> {
-  if (runningCount(ws) === 0) return
+  if (!orchestrationRunning(ws) && runningCount(ws) === 0) return
   await stopAll(ws.id)
 }
 
@@ -245,7 +285,7 @@ function onDragEnd(): void {
             <div class="zone-row">
               <button
                 class="act act-run"
-                :disabled="ws.commands.length === 0 || runningCount(ws) >= ws.commands.length"
+                :disabled="orchestrationRunning(ws) || ws.commands.length === 0 || runningCount(ws) >= ws.commands.length"
                 title="启动该工作区下所有未运行的指令"
                 @click.stop="onStartAll(ws)"
               >
@@ -253,7 +293,7 @@ function onDragEnd(): void {
               </button>
               <button
                 class="act act-stop"
-                :disabled="runningCount(ws) === 0"
+                :disabled="!orchestrationRunning(ws) && runningCount(ws) === 0"
                 title="优雅停止该工作区下所有运行中的指令"
                 @click.stop="onStopAll(ws)"
               >

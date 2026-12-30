@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 import { api, eventsOn } from './api'
 import { compileLevelPattern, resolveLevel, type LogLevel } from './log_level'
 import type {
@@ -57,18 +57,42 @@ interface State {
 
 export const MAX_LOG_LINES = 4000
 
+// —— 会话现场（localStorage 记忆，下次启动恢复选中工作区/指令/页签） ——
+const SESSION_STATE_KEY = 'gl.session.state'
+
+type SessionState = Pick<State, 'selectedWorkspaceId' | 'selectedCommandId' | 'centerTab'>
+
+function loadSessionState(): SessionState {
+  const fallback: SessionState = { selectedWorkspaceId: '', selectedCommandId: '', centerTab: 'log' }
+  try {
+    const raw = localStorage.getItem(SESSION_STATE_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return fallback
+    return {
+      selectedWorkspaceId: typeof parsed.selectedWorkspaceId === 'string' ? parsed.selectedWorkspaceId : '',
+      selectedCommandId: typeof parsed.selectedCommandId === 'string' ? parsed.selectedCommandId : '',
+      centerTab: parsed.centerTab === 'shell' ? 'shell' : 'log',
+    }
+  } catch {
+    return fallback
+  }
+}
+
+const initialSession = loadSessionState()
+
 export const store = reactive<State>({
   ready: false,
   runtimeInfo: { os: '', arch: '', go: '', version: '' },
   workspaces: [],
-  selectedWorkspaceId: '',
-  selectedCommandId: '',
+  selectedWorkspaceId: initialSession.selectedWorkspaceId,
+  selectedCommandId: initialSession.selectedCommandId,
   statuses: {},
   logs: {},
   logTick: 0,
   logTrim: {},
   levelEpoch: 0,
-  centerTab: 'log',
+  centerTab: initialSession.centerTab,
   shellSessions: {},
   shellDirs: {},
   shellHistory: [],
@@ -81,6 +105,21 @@ export const store = reactive<State>({
   orchestrationEvent: null,
   error: '',
 })
+
+watch(
+  () => [store.selectedWorkspaceId, store.selectedCommandId, store.centerTab] as const,
+  ([selectedWorkspaceId, selectedCommandId, centerTab]) => {
+    try {
+      localStorage.setItem(
+        SESSION_STATE_KEY,
+        JSON.stringify({ selectedWorkspaceId, selectedCommandId, centerTab }),
+      )
+    } catch {
+      /* ignore */
+    }
+  },
+  { flush: 'sync' },
+)
 
 // —— 派生选择 ——
 export function selectedWorkspace(): Workspace | undefined {
@@ -192,12 +231,21 @@ export async function refresh(): Promise<void> {
     store.runtimeInfo = info
     store.workspaces = await api.ListWorkspaces()
     rebuildPatternCache()
-    if (!store.selectedWorkspaceId && store.workspaces.length > 0) {
+    if (store.workspaces.length === 0) {
+      store.selectedWorkspaceId = ''
+      store.selectedCommandId = ''
+    } else if (!store.selectedWorkspaceId) {
       selectWorkspace(store.workspaces[0].id)
-    } else if (store.selectedWorkspaceId) {
+    } else {
       const ws = store.workspaces.find((w) => w.id === store.selectedWorkspaceId)
-      if (!ws) selectWorkspace(store.workspaces[0]?.id ?? '')
-      else syncActiveWorkspace(store.selectedWorkspaceId)
+      if (!ws) {
+        selectWorkspace(store.workspaces[0].id)
+      } else if (!store.ready) {
+        // 首次加载：恢复上次选中的工作区与指令
+        selectWorkspace(ws.id, store.selectedCommandId)
+      } else {
+        syncActiveWorkspace(store.selectedWorkspaceId)
+      }
     }
     void loadGitBranches(store.selectedWorkspaceId)
     store.ready = true
@@ -213,13 +261,16 @@ function syncActiveWorkspace(id: string): void {
   void api.SetActiveWorkspace(id).catch(() => {})
 }
 
-export function selectWorkspace(id: string): void {
+export function selectWorkspace(id: string, preferredCommandId = ''): void {
   store.selectedWorkspaceId = id
   syncActiveWorkspace(id)
   const ws = store.workspaces.find((w) => w.id === id)
-  const first = ws?.commands[0]
-  store.selectedCommandId = first?.id ?? ''
-  if (first) loadLog(first.id)
+  const preferred = preferredCommandId
+    ? ws?.commands.find((c) => c.id === preferredCommandId)
+    : undefined
+  const target = preferred ?? ws?.commands[0]
+  store.selectedCommandId = target?.id ?? ''
+  if (target) loadLog(target.id)
   void loadShellData(id)
   void loadGitBranches(id)
   void loadOrchestrationState(id)
@@ -424,7 +475,7 @@ export async function startAll(wsId: string): Promise<boolean> {
       .filter(([, v]) => v !== 'started' && v !== 'skipped')
       .map(([, v]) => v)
     if (failures.length > 0) {
-      store.error = `部分指令启动失败：${failures.join('；')}`
+      store.error = `部分步骤失败：${failures.join('；')}`
       return false
     }
     return true

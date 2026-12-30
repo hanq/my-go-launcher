@@ -83,7 +83,31 @@ function levelOf(e: LogLine): Level {
   return e.lv ?? parseLogLevel(e.line) ?? 'other'
 }
 
-const activeLevels = ref<Level[]>([])
+const LEVELS_KEY = 'gl.log.activeLevels'
+
+function loadActiveLevels(): Level[] {
+  try {
+    const raw = localStorage.getItem(LEVELS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const valid = parsed.filter((x): x is Level => LEVELS.some((lv) => lv.key === x))
+    const unique = [...new Set(valid)]
+    return unique.length === LEVELS.length ? [] : unique
+  } catch {
+    return []
+  }
+}
+
+function saveActiveLevels(): void {
+  try {
+    localStorage.setItem(LEVELS_KEY, JSON.stringify(activeLevels.value))
+  } catch {
+    /* ignore */
+  }
+}
+
+const activeLevels = ref<Level[]>(loadActiveLevels())
 const counts = reactive<Record<Level, number>>({ debug: 0, info: 0, warn: 0, error: 0, other: 0 })
 
 function allActive(): boolean {
@@ -110,12 +134,14 @@ function toggleLevel(lv: Level): void {
     // 全选等价于不过滤
     activeLevels.value = next.length === LEVELS.length ? [] : next
   }
+  saveActiveLevels()
   rebuild()
 }
 
 function showAllLevels(): void {
   if (allActive()) return
   activeLevels.value = []
+  saveActiveLevels()
   rebuild()
 }
 
